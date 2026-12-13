@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ocrClient, type LayoutMode, type LineResult } from "../lib/ocrClient";
+import { ocrClient, type LayoutMode, type LineResult, type TableResult } from "../lib/ocrClient";
 
-type OutputView = "lines" | "plain";
+type OutputView = "lines" | "tables" | "plain";
 
 /** Generates a crisp synthetic test page on canvas so visitors can try the live model in 1 click. */
 function renderSampleCanvas(kind: "bilingual" | "scientific"): HTMLCanvasElement {
@@ -60,7 +60,6 @@ function renderSampleCanvas(kind: "bilingual" | "scientific"): HTMLCanvasElement
 function drawRotatedCanvas(source: HTMLImageElement | HTMLCanvasElement, degrees: number): HTMLCanvasElement {
   const sw = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
   const sh = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
-  // Cap at 1600px on the longest side: ideal sharpness for 64px line height & 1280px detector while keeping memory & latency low
   const maxDim = 1600;
   const scale = Math.max(sw, sh) > maxDim ? maxDim / Math.max(sw, sh) : 1;
   const w = Math.max(1, Math.round(sw * scale));
@@ -91,6 +90,8 @@ export default function Playground() {
   const [fileName, setFileName] = useState<string>("");
 
   const [lines, setLines] = useState<LineResult[]>([]);
+  const [tables, setTables] = useState<TableResult[]>([]);
+  const [docPlainText, setDocPlainText] = useState<string>("");
   const [activeIdx, setActiveIdx] = useState<number | null>(null);
   const [totalMs, setTotalMs] = useState<number>(0);
 
@@ -119,6 +120,8 @@ export default function Playground() {
     setBusy(true);
     setError(null);
     setLines([]);
+    setTables([]);
+    setDocPlainText("");
     setActiveIdx(null);
     setTotalMs(0);
     setStatus(isCached ? "Loading cached model…" : "Preparing on-device model…");
@@ -131,8 +134,15 @@ export default function Playground() {
       onLine: (line) => {
         setLines((prev) => [...prev, line]);
       },
-      onDone: (finalLines, ms) => {
+      onTable: (table) => {
+        setTables((prev) => [...prev, table]);
+      },
+      onDone: (finalLines, finalTables, plain, ms) => {
         setLines(finalLines);
+        setTables(finalTables);
+        setDocPlainText(plain);
+        if (finalTables.length > 0) setOutputView("tables");
+        else setOutputView((v) => (v === "tables" ? "lines" : v));
         setTotalMs(ms);
         setBusy(false);
         setStatus("");
@@ -156,7 +166,6 @@ export default function Playground() {
       setFileName(label);
       setRotation(rot);
 
-      // Use lightweight Object URL instead of blocking base64 PNG data URL
       canvas.toBlob((blob) => {
         if (!blob) return;
         const nextUrl = URL.createObjectURL(blob);
@@ -237,6 +246,8 @@ export default function Playground() {
     setImgSize({ w: 0, h: 0 });
     setFileName("");
     setLines([]);
+    setTables([]);
+    setDocPlainText("");
     setActiveIdx(null);
     setTotalMs(0);
     setBusy(false);
@@ -256,7 +267,7 @@ export default function Playground() {
     );
   };
 
-  const plainText = lines.map((l) => l.text).join("\n");
+  const plainText = docPlainText || lines.map((l) => l.text).join("\n");
   const avgConf = lines.length
     ? Math.round((lines.reduce((s, l) => s + l.confidence, 0) / lines.length) * 100)
     : 0;
@@ -268,13 +279,15 @@ export default function Playground() {
     setTimeout(() => setCopied(false), 1600);
   };
 
-  const handleDownloadTxt = () => {
+  const handleDownload = () => {
     if (!plainText) return;
-    const blob = new Blob([plainText], { type: "text/plain;charset=utf-8" });
+    const ext = tables.length > 0 ? ".md" : ".txt";
+    const mime = tables.length > 0 ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8";
+    const blob = new Blob([plainText], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = (fileName.replace(/\.[^.]+$/, "") || "glyph-output") + ".txt";
+    a.download = (fileName.replace(/\.[^.]+$/, "") || "glyph-output") + ext;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -292,7 +305,7 @@ export default function Playground() {
             On-device Nepali &amp; English OCR
           </h1>
           <p className="text-[14px] text-zinc-600 dark:text-zinc-400 max-w-2xl">
-            Drop a handwritten notebook page, printed scan, or cropped line. Powered by{" "}
+            Drop a handwritten notebook page, bordered table, printed scan, or cropped line. Powered by{" "}
             <span className="font-medium text-zinc-900 dark:text-zinc-100">Glyph Core</span> (6.1M params · 8.93 MB INT8) running locally in a background Web Worker.
           </p>
         </div>
@@ -462,7 +475,7 @@ export default function Playground() {
                   Drop an image here, click to browse, or paste
                 </p>
                 <p className="mt-1.5 text-[13px] text-zinc-500 dark:text-zinc-400">
-                  Nepali handwriting, Devanagari documents, English pages, or math formulas (PNG, JPG, WebP)
+                  Nepali handwriting, bordered tables, Devanagari documents, English pages, or math formulas
                 </p>
               </div>
 
@@ -492,12 +505,25 @@ export default function Playground() {
                   alt={fileName || "Uploaded document"}
                   className="block max-h-[600px] w-auto max-w-full select-none"
                 />
-                {showBoxes && imgSize.w > 0 && lines.length > 0 && (
+                {showBoxes && imgSize.w > 0 && (lines.length > 0 || tables.length > 0) && (
                   <svg
                     viewBox={`0 0 ${imgSize.w} ${imgSize.h}`}
                     className="absolute inset-0 w-full h-full"
                     preserveAspectRatio="none"
                   >
+                    {tables.map((t, ti) => (
+                      <rect
+                        key={`t-${ti}`}
+                        x={t.box[0]}
+                        y={t.box[1]}
+                        width={t.box[2]}
+                        height={t.box[3]}
+                        fill="none"
+                        stroke="rgba(16, 185, 129, 0.75)"
+                        strokeWidth={Math.max(2, imgSize.w / 420)}
+                        strokeDasharray="6 4"
+                      />
+                    ))}
                     {lines.map((l, idx) => {
                       const [x, y, w, h] = l.box;
                       const isActive = activeIdx === idx;
@@ -509,9 +535,9 @@ export default function Playground() {
                           width={w}
                           height={h}
                           rx={Math.max(2, h * 0.06)}
-                          fill={isActive ? "rgba(37, 99, 235, 0.2)" : "rgba(37, 99, 235, 0.06)"}
-                          stroke={isActive ? "#2563eb" : "rgba(37, 99, 235, 0.7)"}
-                          strokeWidth={isActive ? Math.max(2.5, imgSize.w / 320) : Math.max(1.5, imgSize.w / 550)}
+                          fill={isActive ? "rgba(37, 99, 235, 0.2)" : "rgba(37, 99, 235, 0.05)"}
+                          stroke={isActive ? "#2563eb" : "rgba(37, 99, 235, 0.65)"}
+                          strokeWidth={isActive ? Math.max(2.5, imgSize.w / 320) : Math.max(1.4, imgSize.w / 580)}
                           className="cursor-pointer transition-all duration-100"
                           onMouseEnter={() => setActiveIdx(idx)}
                           onMouseLeave={() => setActiveIdx(null)}
@@ -526,7 +552,7 @@ export default function Playground() {
           )}
         </section>
 
-        {/* Right: Extracted Text Panel (5 cols) */}
+        {/* Right: Extracted Text & Tables Panel (5 cols) */}
         <section className="lg:col-span-5 rounded-2xl border border-zinc-200/90 dark:border-zinc-800/90 bg-white dark:bg-[#111113] shadow-[0_1px_3px_rgba(0,0,0,0.03)] overflow-hidden flex flex-col min-h-[460px] lg:max-h-[670px]">
           <div className="px-4 py-3 border-b border-zinc-100 dark:border-zinc-800/80 flex items-center justify-between gap-2 bg-zinc-50/50 dark:bg-zinc-900/50">
             <div className="inline-flex items-center rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-0.5">
@@ -541,6 +567,19 @@ export default function Playground() {
               >
                 Lines
               </button>
+              {tables.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setOutputView("tables")}
+                  className={`px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
+                    outputView === "tables"
+                      ? "bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950"
+                      : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100"
+                  }`}
+                >
+                  Tables ({tables.length})
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setOutputView("plain")}
@@ -550,7 +589,7 @@ export default function Playground() {
                     : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100"
                 }`}
               >
-                Plain text
+                {tables.length > 0 ? "Markdown" : "Plain text"}
               </button>
             </div>
 
@@ -565,32 +604,76 @@ export default function Playground() {
               </button>
               <button
                 type="button"
-                onClick={handleDownloadTxt}
+                onClick={handleDownload}
                 disabled={!plainText}
                 className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-[12px] font-medium text-zinc-700 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-950 dark:hover:text-white disabled:opacity-40 transition-colors cursor-pointer"
               >
-                .txt
+                {tables.length > 0 ? ".md" : ".txt"}
               </button>
             </div>
           </div>
 
           <div className="flex-1 overflow-y-auto p-4">
-            {lines.length === 0 ? (
+            {lines.length === 0 && tables.length === 0 ? (
               <div className="h-full min-h-[340px] flex flex-col items-center justify-center text-center px-6">
                 <p className="text-[14px] font-medium text-zinc-500 dark:text-zinc-400">
-                  {busy ? status || "Analyzing page…" : previewUrl ? "No text detected on this image." : "Extracted text will appear here"}
+                  {busy ? status || "Analyzing page…" : previewUrl ? "No text detected on this image." : "Extracted text & tables will appear here"}
                 </p>
                 {!busy && !previewUrl && (
                   <p className="mt-1.5 text-[12px] text-zinc-400 dark:text-zinc-500 max-w-[260px]">
-                    Hover any extracted line to highlight its exact region on the source page.
+                    Bordered tables are detected cell-by-cell and formatted as copyable Markdown.
                   </p>
                 )}
+              </div>
+            ) : outputView === "tables" && tables.length > 0 ? (
+              <div className="space-y-5">
+                {tables.map((t, ti) => (
+                  <div key={ti} className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+                    <div className="px-3 py-2 bg-zinc-50 dark:bg-zinc-900/70 border-b border-zinc-200/80 dark:border-zinc-800 flex items-center justify-between text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                      <span>
+                        Table {ti + 1} · {t.rows} × {t.cols}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => navigator.clipboard.writeText(t.markdown)}
+                        className="text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                      >
+                        Copy Markdown
+                      </button>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse font-deva text-[14px]">
+                        <tbody>
+                          {t.grid.map((row, ri) => (
+                            <tr
+                              key={ri}
+                              className="border-b last:border-b-0 border-zinc-100 dark:border-zinc-800/80"
+                            >
+                              {row.map((cell, ci) => (
+                                <td
+                                  key={ci}
+                                  className={`px-2.5 py-1.5 border-r last:border-r-0 border-zinc-100 dark:border-zinc-800/80 whitespace-nowrap ${
+                                    ri === 0
+                                      ? "font-medium bg-zinc-50/50 dark:bg-zinc-900/40 text-zinc-950 dark:text-zinc-100"
+                                      : "text-zinc-800 dark:text-zinc-200"
+                                  }`}
+                                >
+                                  {cell || <span className="text-zinc-300 dark:text-zinc-700">—</span>}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ))}
               </div>
             ) : outputView === "plain" ? (
               <textarea
                 readOnly
                 value={plainText}
-                className="w-full h-full min-h-[360px] resize-none bg-transparent font-deva text-[15px] leading-[1.85] text-zinc-900 dark:text-zinc-100 focus:outline-none"
+                className="w-full h-full min-h-[360px] resize-none bg-transparent font-mono text-[13px] leading-[1.75] text-zinc-900 dark:text-zinc-100 focus:outline-none"
               />
             ) : (
               <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
@@ -633,8 +716,9 @@ export default function Playground() {
 
           <div className="px-4 py-2.5 border-t border-zinc-100 dark:border-zinc-800/80 bg-zinc-50/50 dark:bg-zinc-900/50 flex items-center justify-between text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
             <span>
-              {lines.length} {lines.length === 1 ? "line" : "lines"}
-              {lines.length > 0 ? ` · ${avgConf}% avg conf` : ""}
+              {lines.length} {lines.length === 1 ? "item" : "items"}
+              {tables.length > 0 ? ` · ${tables.length} ${tables.length === 1 ? "table" : "tables"}` : ""}
+              {lines.length > 0 ? ` · ${avgConf}% avg` : ""}
             </span>
             <span>{totalMs > 0 ? `${Math.round(totalMs)} ms` : "Worker · WASM"}</span>
           </div>

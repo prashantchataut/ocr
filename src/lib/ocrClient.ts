@@ -1,11 +1,12 @@
-import type { LayoutMode, LineResult } from "./ocr.worker";
+import type { LayoutMode, LineResult, TableResult } from "./ocr.worker";
 
-export type { LayoutMode, LineResult };
+export type { LayoutMode, LineResult, TableResult };
 
 export interface RunCallbacks {
   onStatus: (text: string, downloadPct?: number | null, cached?: boolean) => void;
   onLine: (line: LineResult) => void;
-  onDone: (lines: LineResult[], totalMs: number, cached: boolean) => void;
+  onTable: (table: TableResult) => void;
+  onDone: (lines: LineResult[], tables: TableResult[], plainText: string, totalMs: number, cached: boolean) => void;
   onError: (message: string) => void;
 }
 
@@ -36,12 +37,14 @@ class OcrClient {
           this.activeCallbacks.onStatus(msg.text, msg.downloadPct, msg.cached);
         } else if (msg.type === "line") {
           this.activeCallbacks.onLine(msg.line);
+        } else if (msg.type === "table") {
+          this.activeCallbacks.onTable(msg.table);
         } else if (msg.type === "done") {
           this.cachedState = Boolean(msg.cached);
           this.cacheListeners.forEach((fn) => fn(this.cachedState));
           const cb = this.activeCallbacks;
           this.activeCallbacks = null;
-          cb.onDone(msg.lines, msg.totalMs, msg.cached);
+          cb.onDone(msg.lines, msg.tables ?? [], msg.plainText ?? "", msg.totalMs, msg.cached);
         } else if (msg.type === "error") {
           const cb = this.activeCallbacks;
           this.activeCallbacks = null;
@@ -75,7 +78,6 @@ class OcrClient {
 
     const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
     const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    // Copy into transferable ArrayBuffer so zero main-thread cloning occurs during postMessage
     const buf = imgData.data.buffer.slice(0);
     w.postMessage(
       {

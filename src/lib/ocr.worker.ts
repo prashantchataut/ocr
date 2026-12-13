@@ -1,8 +1,9 @@
 /// <reference lib="webworker" />
 
 /* Dedicated Web Worker for 100% off-main-thread Glyph OCR inference.
-   Handles persistent Cache API storage for model weights, preprocessing, DB text detection,
-   and script-aware CTC recognition without ever blocking the browser UI thread. */
+   Handles persistent Cache API storage for model weights, shadow flattening,
+   bordered-table detection & gridline erasure, DB text detection, and
+   script-aware CTC recognition without ever blocking the browser UI thread. */
 
 import * as ort from "onnxruntime-web/wasm";
 import {
@@ -15,9 +16,11 @@ import {
   suppressRedMarks,
   type Box,
 } from "./detect";
+import { boxInsideTables, detectTables, toMarkdownTable } from "./table";
 
 export type LayoutMode = "auto" | "notebook" | "line" | "scene";
-export type LineResult = { box: Box; text: string; confidence: number; ms: number };
+export type LineResult = { box: Box; text: string; confidence: number; ms: number; isTableCell?: boolean };
+export type TableResult = { box: Box; rows: number; cols: number; grid: string[][]; markdown: string };
 
 type Geometry = { height: number; wstretch: number; wmax: number };
 type Groups = {
@@ -56,7 +59,8 @@ type WorkerOut =
   | { type: "cache-status"; cached: boolean }
   | { type: "status"; jobId: number; text: string; downloadPct?: number | null; cached?: boolean }
   | { type: "line"; jobId: number; line: LineResult }
-  | { type: "done"; jobId: number; lines: LineResult[]; totalMs: number; cached: boolean }
+  | { type: "table"; jobId: number; table: TableResult }
+  | { type: "done"; jobId: number; lines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
   | { type: "error"; jobId: number; message: string };
 
 const CACHE_NAME = "glyph-ocr-v1-preview-assets";
@@ -77,8 +81,6 @@ function configureOrt(baseUrl: string) {
   if (configuredOrt) return;
   const ortBase = new URL("ort/", baseUrl).href;
   ort.env.wasm.wasmPaths = ortBase;
-  // In a dedicated worker, single-threaded SIMD WASM runs completely off the main UI thread
-  // without requiring COOP/COEP headers on GitHub Pages.
   ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
   ort.env.wasm.simd = true;
   configuredOrt = true;
@@ -97,7 +99,7 @@ async function fetchCached(
         return { buffer: await hit.arrayBuffer(), fromCache: true };
       }
     } catch {
-      // CacheStorage may be disabled in strict private browsing; fall through to network
+      // CacheStorage disabled in private mode; fall through to network
     }
   }
 
@@ -175,7 +177,7 @@ function makeGroups(chars: string): Groups {
   return g;
 }
 
-function scriptDecode(d: Float32Array, T: number, K: number, g: Groups): Int32Array {
+function scriptDecode(d: Float32Array, T: number, K: number, g: Groups, relaxOrtho = false): Int32Array {
   const P = new Float32Array(T * K);
   const ids = new Int32Array(T);
   for (let t = 0; t < T; t++) {
@@ -225,6 +227,8 @@ function scriptDecode(d: Float32Array, T: number, K: number, g: Groups): Int32Ar
       rearg(a, b, (k) => (keepAscii ? g.ddig.has(k) : g.adig.has(k)));
     }
   }
+  if (relaxOrtho) return ids;
+
   const illegal = (prev: number, cur: number) => {
     if (cur === 0) return false;
     if (prev === 0 || prev === g.space) return g.matra.has(cur) || (g.halanta > 0 && cur === g.halanta) || g.top.has(cur);
@@ -346,7 +350,6 @@ async function getDetector(baseUrl: string, jobId: number): Promise<ort.Inferenc
   return detectorPromise;
 }
 
-/** Pure typed-array bilinear downscale/resize of RGBA directly into normalized BGR CHW Float32Array for DB detector. */
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 
@@ -453,7 +456,7 @@ function segmentLinesFallback(gray: Float32Array, w: number, h: number): Box[] {
   return boxes;
 }
 
-async function infer(m: LoadedModel, inp: Float32Array, W: number) {
+async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxOrtho = false) {
   const H = m.geo.height;
   const t0 = performance.now();
   const out = await m.session.run({ [m.session.inputNames[0]]: new ort.Tensor("float32", inp, [1, 1, H, W]) });
@@ -461,7 +464,7 @@ async function infer(m: LoadedModel, inp: Float32Array, W: number) {
   const lg = out[m.session.outputNames[0]];
   const [, T, K] = lg.dims;
   const data = lg.data as Float32Array;
-  const ids = scriptDecode(data, T, K, m.groups);
+  const ids = scriptDecode(data, T, K, m.groups, relaxOrtho);
   let prev = 0, text = "", conf = 0, n = 0, logp = 0;
   for (let t = 0; t < T; t++) {
     let bv = -Infinity, z = 0;
@@ -479,27 +482,34 @@ async function infer(m: LoadedModel, inp: Float32Array, W: number) {
   return { text, conf: n ? conf / n : 0, score: logp / Math.max(1, T), ms };
 }
 
-async function recognizeBox(m: LoadedModel, gray: Float32Array, W: number, H: number, box: Box): Promise<LineResult> {
+async function recognizeBox(
+  m: LoadedModel,
+  gray: Float32Array,
+  W: number,
+  H: number,
+  box: Box,
+  isTableCell = false
+): Promise<LineResult> {
   const geoH = m.geo.height;
   const runCrop = async (bx: number, by: number, bw: number, bh: number) => {
-    const outW = Math.max(12, Math.min(m.geo.wmax, Math.round(((bw * geoH) / Math.max(1, bh)) * m.geo.wstretch)));
-    return infer(m, resizeRegion(gray, W, H, bx, by, bw, bh, outW, geoH, 250), outW);
+    const outW = Math.max(16, Math.min(m.geo.wmax, Math.round(((bw * geoH) / Math.max(1, bh)) * m.geo.wstretch)));
+    return infer(m, resizeRegion(gray, W, H, bx, by, bw, bh, outW, geoH, 250), outW, isTableCell);
   };
   const [x, y, w, h] = box;
   let r = await runCrop(x, y, w, h);
-  // Pad-TTA only when first pass confidence is below 0.94 — cuts inference time ~40% on clean lines with zero quality loss
   if (r.conf < 0.94) {
     const px = h * 0.5, py = h * 0.25;
     const r2 = await runCrop(x - px, y - py, w + 2 * px, h + 2 * py);
     r2.ms += r.ms;
     r = r2.score > r.score ? r2 : { ...r, ms: r2.ms };
   }
-  return { box, text: r.text, confidence: r.conf, ms: r.ms };
+  return { box, text: r.text.trim(), confidence: r.conf, ms: r.ms, isTableCell };
 }
 
 function keepLine(l: LineResult): boolean {
   const n = [...l.text.replace(/\s/g, "")].length;
-  if (n === 0 || l.box[3] < 10) return false;
+  if (n === 0 || l.box[3] < 8) return false;
+  if (l.isTableCell) return l.confidence >= 0.45;
   if (l.confidence < 0.55) return false;
   if (n <= 2 && l.confidence < 0.9) return false;
   if (n <= 6 && l.confidence < 0.7) return false;
@@ -551,59 +561,119 @@ async function checkCached(baseUrl: string): Promise<boolean> {
 
       post({ type: "status", jobId, text: "Preparing page…", downloadPct: null });
       const lum = suppressRedMarks(rgba, width, height);
-      const { fl: gray } = flatten(lum, width, height);
+      const { fl: rawGray } = flatten(lum, width, height);
       if (latestJobId !== jobId) return;
 
       const results: LineResult[] = [];
+      const tableResults: TableResult[] = [];
+      const docBlocks: { y: number; text: string }[] = [];
 
       if (effectiveMode === "line") {
         post({ type: "status", jobId, text: "Recognizing line…" });
-        const line = await recognizeBox(model, gray, width, height, [0, 0, width, height]);
+        const line = await recognizeBox(model, rawGray, width, height, [0, 0, width, height], false);
         if (latestJobId !== jobId) return;
-        if (line.text.trim()) {
+        if (line.text) {
           results.push(line);
+          docBlocks.push({ y: 0, text: line.text });
           post({ type: "line", jobId, line });
         }
       } else {
+        // 1. Detect bordered tables and erase their gridlines cleanly before recognition
+        const { tables: detectedTables, cleanGray } =
+          effectiveMode === "notebook" ? detectTables(rawGray, width, height) : { tables: [], cleanGray: rawGray };
+
         const det = await getDetector(baseUrl, jobId);
         if (latestJobId !== jobId) return;
 
-        post({ type: "status", jobId, text: effectiveMode === "notebook" ? "Segmenting lines…" : "Detecting text…" });
+        // 2. Detect non-table text lines
+        post({
+          type: "status",
+          jobId,
+          text: detectedTables.length
+            ? `Found ${detectedTables.length} ${detectedTables.length === 1 ? "table" : "tables"} · detecting text…`
+            : effectiveMode === "notebook"
+              ? "Segmenting lines…"
+              : "Detecting text…",
+        });
+
         let boxes = await detectBoxes(det, rgba, width, height);
         if (latestJobId !== jobId) return;
 
+        if (detectedTables.length) {
+          boxes = boxes.filter((b) => !boxInsideTables(b, detectedTables));
+        }
+
         if (effectiveMode === "notebook") {
           if (boxes.length) {
-            const split1 = splitTallBoxes(boxes, gray, width, height);
-            const rows = splitTallBoxes(mergeRows(split1, 2.2), gray, width, height);
+            const split1 = splitTallBoxes(boxes, cleanGray, width, height);
+            const rows = splitTallBoxes(mergeRows(split1, 2.2), cleanGray, width, height);
             boxes = rows.map(([x, y, w, h]) => {
               const px = Math.round(0.35 * h), py = Math.round(0.08 * h);
               const x0 = Math.max(0, x - px), y0 = Math.max(0, y - py);
               const x1 = Math.min(width, x + w + px), y1 = Math.min(height, y + h + py);
               return [x0, y0, x1 - x0, y1 - y0] as Box;
             });
-          } else {
-            boxes = segmentLinesFallback(gray, width, height);
+          } else if (!detectedTables.length) {
+            boxes = segmentLinesFallback(cleanGray, width, height);
           }
         }
 
+        // Recognize non-table lines
         for (let i = 0; i < boxes.length; i++) {
           if (latestJobId !== jobId) return;
-          post({ type: "status", jobId, text: `Reading line ${i + 1} of ${boxes.length}…` });
-          const line = await recognizeBox(model, gray, width, height, boxes[i]);
+          post({ type: "status", jobId, text: `Reading text line ${i + 1} of ${boxes.length}…` });
+          const line = await recognizeBox(model, cleanGray, width, height, boxes[i], false);
           if (latestJobId !== jobId) return;
           if (keepLine(line)) {
             results.push(line);
+            docBlocks.push({ y: line.box[1], text: line.text });
             post({ type: "line", jobId, line });
           }
+        }
+
+        // 3. Recognize each table cell-by-cell on gridline-erased cleanGray
+        for (let ti = 0; ti < detectedTables.length; ti++) {
+          const tbl = detectedTables[ti];
+          const grid: string[][] = Array.from({ length: tbl.rows }, () => Array(tbl.cols).fill(""));
+          const nonEmpty = tbl.cells.filter((c) => c.cropBox !== null);
+
+          for (let ci = 0; ci < nonEmpty.length; ci++) {
+            if (latestJobId !== jobId) return;
+            const cell = nonEmpty[ci];
+            post({
+              type: "status",
+              jobId,
+              text: `Reading table ${ti + 1}/${detectedTables.length} · cell ${ci + 1}/${nonEmpty.length}…`,
+            });
+            const line = await recognizeBox(model, cleanGray, width, height, cell.cropBox!, true);
+            if (latestJobId !== jobId) return;
+            if (keepLine(line)) {
+              grid[cell.row][cell.col] = line.text;
+              results.push(line);
+              post({ type: "line", jobId, line });
+            }
+          }
+
+          const markdown = toMarkdownTable(grid);
+          const tRes: TableResult = { box: tbl.box, rows: tbl.rows, cols: tbl.cols, grid, markdown };
+          tableResults.push(tRes);
+          docBlocks.push({ y: tbl.box[1], text: markdown });
+          post({ type: "table", jobId, table: tRes });
         }
       }
 
       if (latestJobId !== jobId) return;
+      // Sort final document output in top-to-bottom reading order
+      docBlocks.sort((a, b) => a.y - b.y);
+      results.sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
+      const plainText = docBlocks.map((b) => b.text).join("\n\n");
+
       post({
         type: "done",
         jobId,
         lines: results,
+        tables: tableResults,
+        plainText,
         totalMs: performance.now() - tStart,
         cached: true,
       });
