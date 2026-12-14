@@ -36,7 +36,9 @@ function clusterPositions(vals: number[], tol = 6): number[] {
   if (!vals.length) return [];
   const sorted = [...vals].sort((a, b) => a - b);
   const out: number[] = [];
-  let sum = sorted[0], cnt = 1, last = sorted[0];
+  let sum = sorted[0],
+    cnt = 1,
+    last = sorted[0];
   for (let i = 1; i < sorted.length; i++) {
     if (sorted[i] - last <= tol) {
       sum += sorted[i];
@@ -133,7 +135,14 @@ function findVerticalLinesInBand(
 }
 
 /** Checks whether a continuous dark horizontal border exists along a single row near `y` across [x0..x1]. */
-function hasHorizontalBorder(dark: Uint8Array, W: number, H: number, y: number, x0: number, x1: number): boolean {
+function hasHorizontalBorder(
+  dark: Uint8Array,
+  W: number,
+  H: number,
+  y: number,
+  x0: number,
+  x1: number
+): boolean {
   const sx = Math.min(x1, x0 + 3);
   const ex = Math.max(sx, x1 - 3);
   const span = ex - sx + 1;
@@ -257,7 +266,8 @@ function extractCellLineCrops(
   for (const [bs, be] of finalBands) {
     const y0 = cy0 + bs;
     const y1 = cy0 + be;
-    let ix0 = cx1, ix1 = cx0;
+    let ix0 = cx1,
+      ix1 = cx0;
     let ink = 0;
     for (let y = y0; y <= y1; y++) {
       const off = y * W;
@@ -283,7 +293,11 @@ function extractCellLineCrops(
 }
 
 /** Groups horizontal segments into contiguous table bands and resolves merged cells (colspan/rowspan). */
-export function detectTables(gray: Float32Array, W: number, H: number): {
+export function detectTables(
+  gray: Float32Array,
+  W: number,
+  H: number
+): {
   tables: DetectedTable[];
   cleanGray: Float32Array;
 } {
@@ -294,7 +308,7 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
 
   const minHLine = Math.max(80, Math.floor(W * 0.22));
   const hRaw = findHorizontalLines(dark, W, H, minHLine);
-  if (hRaw.length < 3) return { tables: [], cleanGray };
+  if (hRaw.length < 2) return { tables: [], cleanGray };
 
   // Merge vertically adjacent or collinear horizontal segments (thick 2-4px borders or slightly broken lines)
   const hMerged: Segment[] = [];
@@ -321,7 +335,7 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
   const hLines = hMerged
     .filter((s) => s.end - s.start + 1 >= Math.max(100, Math.floor(W * 0.28)))
     .sort((a, b) => a.pos - b.pos);
-  if (hLines.length < 3) return { tables: [], cleanGray };
+  if (hLines.length < 2) return { tables: [], cleanGray };
 
   const used = new Uint8Array(hLines.length);
   const tables: DetectedTable[] = [];
@@ -350,14 +364,14 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
         cand.pos,
         true
       );
-      if (vBetween.length >= 3) {
+      if (vBetween.length >= 2) {
         groupIdx.push(j);
         gx0 = Math.min(gx0, cand.start);
         gx1 = Math.max(gx1, cand.end);
       }
     }
 
-    if (groupIdx.length < 3) continue;
+    if (groupIdx.length < 2) continue;
 
     const rowYs = clusterPositions(
       groupIdx.map((idx) => hLines[idx].pos),
@@ -384,7 +398,7 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
       for (const vx of rv) allVXs.push(vx);
     }
     const candXs = clusterPositions(allVXs, 6);
-    const minRowsForCol = nRows >= 3 ? 2 : 1;
+    const minRowsForCol = 1;
     const colXs = candXs.filter((vx) => {
       let count = 0;
       for (let r = 0; r < nRows; r++) {
@@ -392,11 +406,12 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
       }
       return count >= minRowsForCol;
     });
-    if (colXs.length < 3) continue;
+    if (colXs.length < 2) continue;
 
     for (const idx of groupIdx) used[idx] = 1;
 
     const nCols = colXs.length - 1;
+    if (nRows === 1 && nCols === 1) continue;
 
     // Determine exact presence of every horizontal & vertical border segment
     const hBorder: boolean[][] = Array.from({ length: nRows + 1 }, (_, r) =>
@@ -417,7 +432,11 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
       for (let c = 0; c < nCols; c++) {
         if (!hBorder[r][c]) continue;
         for (let yy = Math.max(0, ry - padErase); yy <= Math.min(H - 1, ry + padErase); yy++) {
-          for (let xx = Math.max(0, colXs[c] - padErase); xx <= Math.min(W - 1, colXs[c + 1] + padErase); xx++) {
+          for (
+            let xx = Math.max(0, colXs[c] - padErase);
+            xx <= Math.min(W - 1, colXs[c + 1] + padErase);
+            xx++
+          ) {
             cleanGray[yy * W + xx] = 250;
           }
         }
@@ -427,7 +446,11 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
       for (let c = 0; c <= nCols; c++) {
         if (!vBorder[r][c]) continue;
         const cx = colXs[c];
-        for (let yy = Math.max(0, rowYs[r] - padErase); yy <= Math.min(H - 1, rowYs[r + 1] + padErase); yy++) {
+        for (
+          let yy = Math.max(0, rowYs[r] - padErase);
+          yy <= Math.min(H - 1, rowYs[r + 1] + padErase);
+          yy++
+        ) {
           for (let xx = Math.max(0, cx - padErase); xx <= Math.min(W - 1, cx + padErase); xx++) {
             cleanGray[yy * W + xx] = 250;
           }

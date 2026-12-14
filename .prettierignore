@@ -1,0 +1,8 @@
+node_modules
+dist
+public/models
+public/ort
+test-results
+playwright-report
+package-lock.json
+tests/fixtures/charset.preview.json

@@ -25,26 +25,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
 
-      - name: Install & Build
+      - name: Verify and build
         run: |
-          npm install
+          npm ci
+          npm test
+          npm run assets:setup
           npm run build
-
-      - name: Copy ONNX Runtime Web WASM
-        run: |
-          mkdir -p dist/ort
-          cp node_modules/onnxruntime-web/dist/ort.wasm.min.js dist/ort/
-          cp node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm dist/ort/
-          cp node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs dist/ort/
-
-      - name: Fetch v1.0.0-preview Model Assets from Releases
-        run: |
-          mkdir -p dist/models
-          BASE="https://github.com/${{ github.repository }}/releases/download/v1.0.0-preview"
-          curl -fsSL "$BASE/glyph-core.int8.onnx" -o dist/models/glyph-core.int8.onnx
-          curl -fsSL "$BASE/charset.json" -o dist/models/charset.json
-          curl -fsSL "$BASE/det.onnx" -o dist/models/det.onnx
           touch dist/.nojekyll
 
       - name: Setup Pages

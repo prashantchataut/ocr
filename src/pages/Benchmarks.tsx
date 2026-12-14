@@ -11,10 +11,6 @@ export default function Benchmarks() {
     <div className="space-y-10">
       {/* Header */}
       <div className="space-y-2 max-w-2xl">
-        <div className="inline-flex items-center gap-2 text-[11px] font-mono uppercase tracking-wider text-blue-700 dark:text-blue-400">
-          <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400" />
-          <span>First Public Preview · Ongoing Benchmarks</span>
-        </div>
         <h1 className="font-display text-4xl sm:text-[44px] leading-[1.06] tracking-tight text-zinc-950 dark:text-zinc-50">
           Benchmarks
         </h1>
@@ -23,7 +19,9 @@ export default function Benchmarks() {
           <span className="font-medium text-zinc-900 dark:text-zinc-100">
             {MODEL_SPECS.name} ({MODEL_SPECS.params} · {MODEL_SPECS.sizeMb} MB {MODEL_SPECS.quantization})
           </span>{" "}
-          weights alongside public open-weight and classical OCR models.
+          weights alongside public open-weight and classical OCR models. These are reported preview
+          evaluations; this repository does not include the original evaluation corpus or independently
+          reproduced predictions. CPU timings are historical measurements, not browser speed guarantees.
         </p>
       </div>
 
@@ -39,7 +37,7 @@ export default function Benchmarks() {
               <span className="font-mono text-3xl font-semibold tracking-tight tabular-nums text-zinc-950 dark:text-zinc-50">
                 {m.value}
               </span>
-              <span className="text-[11px] font-mono text-zinc-400 dark:text-zinc-500">{m.unit}</span>
+              <span className="text-[11px] font-mono text-zinc-600 dark:text-zinc-400">{m.unit}</span>
             </div>
             <div className="mt-2 text-[12px] text-zinc-500 dark:text-zinc-400">{m.sub}</div>
           </div>
@@ -57,7 +55,9 @@ export default function Benchmarks() {
               Held-out public Nepali handwritten lines. Lower CER is better.
             </p>
           </div>
-          <span className="font-mono text-[11px] text-zinc-400 dark:text-zinc-500">NFC · collapsed whitespace</span>
+          <span className="font-mono text-[11px] text-zinc-600 dark:text-zinc-400">
+            NFC · collapsed whitespace
+          </span>
         </div>
 
         <div className="p-6 space-y-4">
@@ -68,12 +68,14 @@ export default function Benchmarks() {
                 <div className="col-span-5 sm:col-span-4 flex items-center gap-2 min-w-0">
                   <span
                     className={`text-[13px] truncate ${
-                      row.isGlyph ? "font-semibold text-zinc-950 dark:text-zinc-50" : "text-zinc-600 dark:text-zinc-400"
+                      row.isGlyph
+                        ? "font-semibold text-zinc-950 dark:text-zinc-50"
+                        : "text-zinc-600 dark:text-zinc-400"
                     }`}
                   >
                     {row.model}
                   </span>
-                  <span className="hidden sm:inline-block font-mono text-[10px] text-zinc-400 dark:text-zinc-500 shrink-0">
+                  <span className="hidden sm:inline-block font-mono text-[10px] text-zinc-600 dark:text-zinc-400 shrink-0">
                     {row.params}
                   </span>
                 </div>
@@ -90,7 +92,9 @@ export default function Benchmarks() {
                 <div className="col-span-2 text-right">
                   <span
                     className={`font-mono text-[13px] tabular-nums ${
-                      row.isGlyph ? "font-semibold text-blue-700 dark:text-blue-400" : "text-zinc-500 dark:text-zinc-400"
+                      row.isGlyph
+                        ? "font-semibold text-blue-700 dark:text-blue-400"
+                        : "text-zinc-500 dark:text-zinc-400"
                     }`}
                   >
                     {row.cer.toFixed(2)}%
@@ -109,7 +113,8 @@ export default function Benchmarks() {
             Cross-Domain Comparison Against Public Models
           </h2>
           <p className="text-[12px] text-zinc-500 dark:text-zinc-400 mt-0.5">
-            Micro CER (%) across Nepali handwriting, English IAM handwriting, and printed Nepali (Sarvam Indic OCR Bench).
+            Micro CER (%) across Nepali handwriting, English IAM handwriting, and printed Nepali (Sarvam Indic
+            OCR Bench).
           </p>
         </div>
         <div className="overflow-x-auto">
@@ -136,7 +141,13 @@ export default function Benchmarks() {
                 >
                   <td className="py-3.5 px-6">
                     <div className="flex items-center gap-2">
-                      <span className={row.isGlyph ? "font-semibold text-zinc-950 dark:text-zinc-50" : "text-zinc-900 dark:text-zinc-200"}>
+                      <span
+                        className={
+                          row.isGlyph
+                            ? "font-semibold text-zinc-950 dark:text-zinc-50"
+                            : "text-zinc-900 dark:text-zinc-200"
+                        }
+                      >
                         {row.model}
                       </span>
                       {row.isGlyph && (
@@ -146,11 +157,21 @@ export default function Benchmarks() {
                       )}
                     </div>
                   </td>
-                  <td className="py-3.5 px-4 font-mono text-[12px] text-zinc-500 dark:text-zinc-400">{row.params}</td>
-                  <td className="py-3.5 px-4 font-mono text-[12px] text-zinc-500 dark:text-zinc-400">{row.runtime}</td>
+                  <td className="py-3.5 px-4 font-mono text-[12px] text-zinc-500 dark:text-zinc-400">
+                    {row.params}
+                  </td>
+                  <td className="py-3.5 px-4 font-mono text-[12px] text-zinc-500 dark:text-zinc-400">
+                    {row.runtime}
+                  </td>
                   <td className="py-3.5 px-4 text-right font-mono tabular-nums">
                     {row.neHwCer !== null ? (
-                      <span className={row.isGlyph ? "font-semibold text-blue-700 dark:text-blue-400" : "text-zinc-600 dark:text-zinc-300"}>
+                      <span
+                        className={
+                          row.isGlyph
+                            ? "font-semibold text-blue-700 dark:text-blue-400"
+                            : "text-zinc-600 dark:text-zinc-300"
+                        }
+                      >
                         {row.neHwCer.toFixed(2)}%
                       </span>
                     ) : (
@@ -159,7 +180,13 @@ export default function Benchmarks() {
                   </td>
                   <td className="py-3.5 px-4 text-right font-mono tabular-nums">
                     {row.iamCer !== null ? (
-                      <span className={row.isGlyph ? "font-semibold text-zinc-950 dark:text-zinc-50" : "text-zinc-600 dark:text-zinc-300"}>
+                      <span
+                        className={
+                          row.isGlyph
+                            ? "font-semibold text-zinc-950 dark:text-zinc-50"
+                            : "text-zinc-600 dark:text-zinc-300"
+                        }
+                      >
                         {row.iamCer.toFixed(2)}%
                       </span>
                     ) : (
@@ -168,7 +195,13 @@ export default function Benchmarks() {
                   </td>
                   <td className="py-3.5 px-6 text-right font-mono tabular-nums">
                     {row.sarvamCer !== null ? (
-                      <span className={row.isGlyph ? "font-semibold text-blue-700 dark:text-blue-400" : "text-zinc-600 dark:text-zinc-300"}>
+                      <span
+                        className={
+                          row.isGlyph
+                            ? "font-semibold text-blue-700 dark:text-blue-400"
+                            : "text-zinc-600 dark:text-zinc-300"
+                        }
+                      >
                         {row.sarvamCer.toFixed(2)}%
                       </span>
                     ) : (
@@ -186,7 +219,9 @@ export default function Benchmarks() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <section className="lg:col-span-7 rounded-2xl border border-zinc-200/90 dark:border-zinc-800/90 bg-white dark:bg-[#111113] shadow-[0_1px_2px_rgba(0,0,0,0.03)] overflow-hidden">
           <div className="px-6 py-4 border-b border-zinc-100 dark:border-zinc-800/80">
-            <h2 className="text-[15px] font-semibold text-zinc-950 dark:text-zinc-50">Additional Evaluations</h2>
+            <h2 className="text-[15px] font-semibold text-zinc-950 dark:text-zinc-50">
+              Additional Evaluations
+            </h2>
             <p className="text-[12px] text-zinc-500 dark:text-zinc-400 mt-0.5">
               End-to-end document and scientific notation checks on the preview release.
             </p>
@@ -213,7 +248,9 @@ export default function Benchmarks() {
 
         <section className="lg:col-span-5 rounded-2xl border border-zinc-200/90 dark:border-zinc-800/90 bg-white dark:bg-[#111113] shadow-[0_1px_2px_rgba(0,0,0,0.03)] overflow-hidden">
           <div className="px-6 py-4 border-b border-zinc-100 dark:border-zinc-800/80">
-            <h2 className="text-[15px] font-semibold text-zinc-950 dark:text-zinc-50">Preview Release Specs</h2>
+            <h2 className="text-[15px] font-semibold text-zinc-950 dark:text-zinc-50">
+              Preview Release Specs
+            </h2>
             <p className="text-[12px] text-zinc-500 dark:text-zinc-400 mt-0.5">
               Packaged in Release {MODEL_SPECS.releaseTag}.
             </p>
@@ -222,7 +259,10 @@ export default function Benchmarks() {
             {[
               ["Model", `${MODEL_SPECS.name} (${MODEL_SPECS.params} · ${MODEL_SPECS.stage})`],
               ["Quantized Weights", `${MODEL_SPECS.sizeMb} MB (${MODEL_SPECS.quantization})`],
-              ["CPU Latency", `${MODEL_SPECS.cpuLatencyMs} ms/line · ${MODEL_SPECS.notebookPageLatencyS} s/page`],
+              [
+                "CPU Latency",
+                `${MODEL_SPECS.cpuLatencyMs} ms/line · ${MODEL_SPECS.notebookPageLatencyS} s/page`,
+              ],
               ["Text Detector", `${MODEL_SPECS.detectorName} · ${MODEL_SPECS.detectorSizeMb} MB`],
               ["Runtime", "ONNX Runtime Web (WASM · CPU)"],
               ["Code License", "MIT License"],
@@ -230,7 +270,9 @@ export default function Benchmarks() {
             ].map(([k, v]) => (
               <div key={k} className="px-6 py-3 flex items-center justify-between gap-4">
                 <dt className="text-zinc-500 dark:text-zinc-400">{k}</dt>
-                <dd className="font-mono text-[12px] font-medium text-zinc-900 dark:text-zinc-100 text-right">{v}</dd>
+                <dd className="font-mono text-[12px] font-medium text-zinc-900 dark:text-zinc-100 text-right">
+                  {v}
+                </dd>
               </div>
             ))}
           </dl>

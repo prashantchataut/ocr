@@ -1,106 +1,132 @@
-import type { LayoutMode, LineResult, TableCellResult, TableResult } from "./ocr.worker";
-
-export type { LayoutMode, LineResult, TableCellResult, TableResult };
-
-export interface RunCallbacks {
-  onStatus: (text: string, downloadPct?: number | null, cached?: boolean) => void;
-  onLine: (line: LineResult) => void;
-  onTable: (table: TableResult) => void;
-  onDone: (lines: LineResult[], tables: TableResult[], plainText: string, totalMs: number, cached: boolean) => void;
-  onError: (message: string) => void;
-}
-
-class OcrClient {
+import { LIMITS } from "./limits";
+import type { LayoutMode, OcrResult, WorkerIn, WorkerOut } from "./ocrTypes";
+export type { LayoutMode, LineResult, TableCellResult, TableResult, OcrResult } from "./ocrTypes";
+export type RunOptions = { signal?: AbortSignal; onStatus?: (text: string, pct?: number | null) => void };
+/** One active request, one terminal outcome. Cancellation terminates inference immediately. */
+export class OcrClient {
   private worker: Worker | null = null;
   private jobCounter = 0;
-  private activeJobId = 0;
-  private activeCallbacks: RunCallbacks | null = null;
-  private cacheListeners = new Set<(cached: boolean) => void>();
-  private cachedState = false;
-
-  private ensureWorker(): Worker {
-    if (!this.worker) {
-      this.worker = new Worker(new URL("./ocr.worker.ts", import.meta.url), { type: "module" });
-      this.worker.onmessage = (ev: MessageEvent) => {
-        const msg = ev.data;
-        if (msg.type === "cache-status") {
-          this.cachedState = Boolean(msg.cached);
-          this.cacheListeners.forEach((fn) => fn(this.cachedState));
-          return;
-        }
-        if (msg.jobId !== this.activeJobId || !this.activeCallbacks) return;
-        if (msg.type === "status") {
-          if (msg.cached) {
-            this.cachedState = true;
-            this.cacheListeners.forEach((fn) => fn(true));
-          }
-          this.activeCallbacks.onStatus(msg.text, msg.downloadPct, msg.cached);
-        } else if (msg.type === "line") {
-          this.activeCallbacks.onLine(msg.line);
-        } else if (msg.type === "table") {
-          this.activeCallbacks.onTable(msg.table);
-        } else if (msg.type === "done") {
-          this.cachedState = Boolean(msg.cached);
-          this.cacheListeners.forEach((fn) => fn(this.cachedState));
-          const cb = this.activeCallbacks;
-          this.activeCallbacks = null;
-          cb.onDone(msg.lines, msg.tables ?? [], msg.plainText ?? "", msg.totalMs, msg.cached);
-        } else if (msg.type === "error") {
-          const cb = this.activeCallbacks;
-          this.activeCallbacks = null;
-          cb.onError(msg.message);
-        }
-      };
-      this.worker.onerror = (e) => {
-        const cb = this.activeCallbacks;
-        this.activeCallbacks = null;
-        cb?.onError(e.message || "OCR worker encountered an error.");
-      };
-      this.worker.postMessage({ type: "init", baseUrl: document.baseURI });
-    }
-    return this.worker;
+  private active: {
+    id: number;
+    resolve: (r: OcrResult) => void;
+    reject: (e: Error) => void;
+    cleanup: () => void;
+    status?: RunOptions["onStatus"];
+    refresh: () => void;
+  } | null = null;
+  private listeners = new Set<(cached: boolean) => void>();
+  private cached = false;
+  constructor(
+    private createWorker = () => new Worker(new URL("./ocr.worker.ts", import.meta.url), { type: "module" })
+  ) {}
+  private setCached(value: boolean) {
+    this.cached = value;
+    this.listeners.forEach((fn) => fn(value));
   }
-
-  subscribeCache(fn: (cached: boolean) => void): () => void {
-    this.cacheListeners.add(fn);
-    this.ensureWorker();
-    fn(this.cachedState);
+  private resetWorker() {
+    this.worker?.terminate();
+    this.worker = null;
+  }
+  private finish(error?: Error, result?: OcrResult) {
+    const active = this.active;
+    this.active = null;
+    active?.cleanup();
+    if (error) active?.reject(error);
+    else if (result) active?.resolve(result);
+  }
+  private ensureWorker() {
+    if (this.worker) return this.worker;
+    const worker = this.createWorker();
+    this.worker = worker;
+    worker.onmessage = (event: MessageEvent<WorkerOut>) => {
+      if (worker !== this.worker) return;
+      const msg = event.data;
+      if (msg.type === "cache-status") {
+        this.setCached(msg.cached);
+        return;
+      }
+      if (!this.active || msg.jobId !== this.active.id) return;
+      this.active.refresh();
+      if (msg.type === "status") {
+        if (msg.cached !== undefined) this.setCached(msg.cached);
+        this.active.status?.(msg.text, msg.downloadPct);
+      } else if (msg.type === "done") {
+        this.setCached(msg.cached);
+        this.finish(undefined, msg);
+      } else if (msg.type === "error") {
+        this.resetWorker();
+        this.finish(new Error(msg.message));
+      }
+    };
+    const fail = () => {
+      if (worker !== this.worker) return;
+      this.resetWorker();
+      this.finish(new Error("The OCR worker stopped unexpectedly. Your document is still here; try again."));
+    };
+    worker.onerror = fail;
+    worker.onmessageerror = fail;
+    worker.postMessage({ type: "init", baseUrl: document.baseURI } satisfies WorkerIn);
+    return worker;
+  }
+  subscribeCache(fn: (cached: boolean) => void) {
+    this.listeners.add(fn);
+    fn(this.cached);
+    // Creating a worker is deferred until OCR is requested; native documents need no model.
     return () => {
-      this.cacheListeners.delete(fn);
+      this.listeners.delete(fn);
     };
   }
-
-  run(canvas: HTMLCanvasElement, mode: LayoutMode, callbacks: RunCallbacks): number {
-    const w = this.ensureWorker();
-    const jobId = ++this.jobCounter;
-    this.activeJobId = jobId;
-    this.activeCallbacks = callbacks;
-
-    const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
-    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const buf = imgData.data.buffer.slice(0);
-    w.postMessage(
-      {
-        type: "run",
-        jobId,
-        baseUrl: document.baseURI,
-        rgba: buf,
-        width: canvas.width,
-        height: canvas.height,
-        mode,
-      },
-      [buf]
-    );
-    return jobId;
+  run(canvas: HTMLCanvasElement, mode: LayoutMode, options: RunOptions = {}): Promise<OcrResult> {
+    if (options.signal?.aborted)
+      return Promise.reject(options.signal.reason ?? new DOMException("Cancelled", "AbortError"));
+    this.cancel();
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout>;
+      const abort = () => this.cancel();
+      const refresh = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          this.resetWorker();
+          this.finish(new Error("OCR timed out. Try a smaller crop or another layout mode."));
+        }, LIMITS.jobTimeoutMs);
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", abort);
+      };
+      const id = ++this.jobCounter;
+      this.active = { id, resolve, reject, cleanup, status: options.onStatus, refresh };
+      options.signal?.addEventListener("abort", abort, { once: true });
+      refresh();
+      try {
+        if (!canvas.width || !canvas.height || canvas.width * canvas.height > LIMITS.renderPixels)
+          throw new Error("Page is too large to process. Crop it or choose a smaller image.");
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) throw new Error("Your browser could not open this image.");
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const rgba = pixels.data.buffer as ArrayBuffer;
+        this.ensureWorker().postMessage(
+          {
+            type: "run",
+            jobId: id,
+            baseUrl: document.baseURI,
+            rgba,
+            width: canvas.width,
+            height: canvas.height,
+            mode,
+          } satisfies WorkerIn,
+          [rgba]
+        );
+      } catch (error) {
+        this.resetWorker();
+        this.finish(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
   }
-
   cancel() {
-    if (this.worker && this.activeJobId) {
-      this.worker.postMessage({ type: "cancel", jobId: this.activeJobId });
-    }
-    this.activeJobId = ++this.jobCounter;
-    this.activeCallbacks = null;
+    if (!this.active) return;
+    this.resetWorker();
+    this.finish(new DOMException("Cancelled", "AbortError"));
   }
 }
-
 export const ocrClient = new OcrClient();

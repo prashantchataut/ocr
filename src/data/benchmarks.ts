@@ -36,7 +36,7 @@ export const HERO_METRICS: CapabilityCard[] = [
     label: "Nepali Handwriting",
     value: "6.35%",
     unit: "CER",
-    sub: "2× lower error than sanoOCR v0.2",
+    sub: "34% less error vs sanoOCR +LM",
   },
   {
     label: "English Handwriting (IAM)",
@@ -48,13 +48,13 @@ export const HERO_METRICS: CapabilityCard[] = [
     label: "Real Nepali Notebooks",
     value: "14.21%",
     unit: "CER",
-    sub: "Full-page · 0.59 s/page CPU",
+    sub: "Reported full-page evaluation",
   },
   {
     label: "On-Device Footprint",
     value: "8.93",
     unit: "MB",
-    sub: "6.1M params · 7.5 ms/line CPU",
+    sub: "Recognizer size; runtime is additional",
   },
 ];
 

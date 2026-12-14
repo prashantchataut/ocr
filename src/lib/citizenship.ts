@@ -77,48 +77,36 @@ function stripAfter(text: string, regex: RegExp): string {
 
 function normalizeSex(raw: string): { ne: string; en: string } {
   const t = raw.trim();
-  if (/पुरुष|पुरूष|male/i.test(t)) return { ne: "पुरुष", en: "Male" };
-  if (/महिला|female/i.test(t)) return { ne: "महिला", en: "Female" };
-  if (/अन्य|other/i.test(t)) return { ne: "अन्य", en: "Other" };
+  if (/पुरुष|पुरूष|\bmale\b/i.test(t)) return { ne: "पुरुष", en: "Male" };
+  if (/महिला|\bfemale\b/i.test(t)) return { ne: "महिला", en: "Female" };
+  if (/अन्य|\bother\b/i.test(t)) return { ne: "अन्य", en: "Other" };
   return { ne: cleanVal(t), en: "" };
 }
 
-/** Splits OCR lines into separate vertical cards when multiple citizenships are scanned on one page. */
+/** Group cards around repeated certificate titles, independent of scan scale. */
 function splitIntoCards(lines: LineResult[]): LineResult[][] {
   const sorted = [...lines].sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
-  const headerIndices: number[] = [];
-
-  for (let i = 0; i < sorted.length; i++) {
-    const t = sorted[i].text;
-    const isTopHeader =
-      /नेपाल\s*सरकार/.test(t) ||
-      /गृह\s*मन्त्रालय/.test(t) ||
-      /नेपाली\s*नागरिकताको\s*प्रमाण/.test(t);
-    if (!isTopHeader) continue;
-
-    if (headerIndices.length === 0) {
-      headerIndices.push(i);
-    } else {
-      const prevIdx = headerIndices[headerIndices.length - 1];
-      const prevY = sorted[prevIdx].box[1];
-      const curY = sorted[i].box[1];
-      // Treat as a new card if vertically separated by >= 140px (or >= 6 lines after previous header)
-      if (curY - prevY > 140 || (i - prevIdx >= 6 && curY - prevY > 60)) {
-        headerIndices.push(i);
+  const anchors = sorted.filter((l) => /नागरिकताको\s*प्रमाण/.test(l.text));
+  if (anchors.length <= 1) return [sorted];
+  const groups = anchors.map(() => [] as LineResult[]);
+  for (const line of sorted) {
+    const [x, y, w, h] = line.box;
+    let best = 0,
+      distance = Infinity;
+    anchors.forEach((anchor, i) => {
+      const [ax, ay, aw, ah] = anchor.box;
+      // Headers above a certificate remain with it; body fields belong to the preceding title.
+      const dx = Math.abs(x + w / 2 - ax - aw / 2) / Math.max(aw, w, 1);
+      const dy = y - ay;
+      const cost = dx * 4 + (dy < -3 * Math.max(h, ah) ? Math.abs(dy) * 4 : Math.abs(dy)) / Math.max(ah, 1);
+      if (cost < distance) {
+        distance = cost;
+        best = i;
       }
-    }
+    });
+    groups[best].push(line);
   }
-
-  if (headerIndices.length <= 1) return [sorted];
-
-  const groups: LineResult[][] = [];
-  for (let k = 0; k < headerIndices.length; k++) {
-    const start = k === 0 ? 0 : headerIndices[k];
-    const end = k + 1 < headerIndices.length ? headerIndices[k + 1] : sorted.length;
-    const slice = sorted.slice(start, end);
-    if (slice.length >= 3) groups.push(slice);
-  }
-  return groups.length ? groups : [sorted];
+  return groups.filter((g) => g.length);
 }
 
 /** Finds the closest text box sitting to the right of `anchor` on the same horizontal row. */
@@ -137,7 +125,9 @@ function findRightValue(anchor: LineResult, cardLines: LineResult[]): string {
       const sameRow = Math.abs(ocy - acy) <= maxH * 0.95;
       const toRight = ox >= axEnd - Math.min(20, aw * 0.25) && ox - axEnd <= Math.max(220, ah * 14);
       // Do not steal another field label on the far right (like लिङ्ग: or वडा नं.:)
-      const isOtherLabel = /^(लिङ्ग|वडा\s*नं|ना\.\s*प्र|ना\.\s*कि|जन्म\s*स्थान|स्थायी)/.test(other.text.trim());
+      const isOtherLabel = /^(लिङ्ग|वडा\s*नं|ना\.\s*प्र|ना\.\s*कि|जन्म\s*स्थान|स्थायी)/.test(
+        other.text.trim()
+      );
       return sameRow && toRight && !isOtherLabel;
     })
     .sort((a, b) => a.box[0] - b.box[0]);
@@ -212,11 +202,7 @@ function parseSingleCard(cardLines: LineResult[], index: number): CitizenshipCar
     }
 
     // Full Name (नाम थर) — distinguish from Father/Mother/Spouse name
-    if (
-      !card.fullName &&
-      /नाम\s*थर/.test(t) &&
-      !/(बाबुको|आमाको|पति|पत्नी|पतिको)/.test(t)
-    ) {
+    if (!card.fullName && /नाम\s*थर/.test(t) && !/(बाबुको|आमाको|पति|पत्नी|पतिको)/.test(t)) {
       let val = stripAfter(t, /नाम\s*थर\s*[:：\-]?/);
       if (!val) val = findRightValue(line, cardLines);
       // Strip trailing लिङ्ग if merged on same line
@@ -245,7 +231,10 @@ function parseSingleCard(cardLines: LineResult[], index: number): CitizenshipCar
 
     // Municipality / VDC (न.पा. / गा.वि.स. / उ.म.न.पा. / म.न.पा.)
     if (/(न\.?\s*पा\.?|गा\.?\s*वि\.?\s*स\.?|गा\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?)/.test(t)) {
-      let mun = stripAfter(t, /(?:उ\.?\s*म\.?\s*|म\.?\s*)?(?:न\.?\s*पा\.?|गा\.?\s*वि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/);
+      let mun = stripAfter(
+        t,
+        /(?:उ\.?\s*म\.?\s*|म\.?\s*)?(?:न\.?\s*पा\.?|गा\.?\s*वि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/
+      );
       if (!mun) mun = findRightValue(line, cardLines);
       mun = cleanVal(mun.replace(/वडा\s*नं.*$/, ""));
       if (mun) {
@@ -341,7 +330,9 @@ export function formatCitizenshipMarkdown(cards: CitizenshipCard[]): string {
         ["Date of Birth (जन्म मिति)", c.dateOfBirth],
         [
           "Birth Place (जन्म स्थान)",
-          [c.birthDistrict, c.birthMunicipality, c.birthWard ? `वडा नं. ${c.birthWard}` : ""].filter(Boolean).join(", "),
+          [c.birthDistrict, c.birthMunicipality, c.birthWard ? `वडा नं. ${c.birthWard}` : ""]
+            .filter(Boolean)
+            .join(", "),
         ],
         [
           "Permanent Address (स्थायी बासस्थान)",
@@ -359,8 +350,13 @@ export function formatCitizenshipMarkdown(cards: CitizenshipCard[]): string {
       ];
       const rows = allRows.filter(([, v]) => Boolean(v));
 
-      const header = cards.length > 1 ? `### Citizenship Card ${c.index}\n\n` : `### Nepali Citizenship Certificate\n\n`;
-      const table = ["| Field | Value |", "| --- | --- |", ...rows.map(([k, v]) => `| ${k} | ${v} |`)].join("\n");
+      const header =
+        cards.length > 1 ? `### Citizenship Card ${c.index}\n\n` : `### Nepali Citizenship Certificate\n\n`;
+      const table = [
+        "| Field | Value |",
+        "| --- | --- |",
+        ...rows.map(([k, v]) => `| ${k} | ${v.replace(/\|/g, "\\|").replace(/\n/g, " ")} |`),
+      ].join("\n");
       return header + table;
     })
     .join("\n\n");

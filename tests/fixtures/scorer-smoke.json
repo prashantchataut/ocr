@@ -1,0 +1,12 @@
+[
+  {
+    "id": "nepali-exact",
+    "reference": "नेपाल",
+    "prediction": "नेपाल"
+  },
+  {
+    "id": "latin-substitution",
+    "reference": "cat",
+    "prediction": "cut"
+  }
+]

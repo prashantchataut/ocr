@@ -2,6 +2,7 @@ node_modules/
 dist/
 public/models/
 public/ort/
-*.onnx
-.DS_Store
+playwright-report/
+test-results/
+coverage/
 *.local

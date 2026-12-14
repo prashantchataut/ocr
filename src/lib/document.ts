@@ -1,56 +1,140 @@
-/* Client-side PDF and Word (.docx) loader for the Glyph OCR Playground.
-   Lazy-loaded only when the user uploads a .pdf or .docx so initial bundle stays minimal.
-   - PDF: renders each page at crisp resolution via pdfjs-dist (local bundled worker).
-   - DOCX: extracts native paragraphs, native tables (with colSpan/rowSpan), and any
-     embedded scanned images from word/media/* for on-device OCR. */
-
-import { unzipSync, strFromU8 } from "fflate";
+import { unzip, unzipSync, strFromU8, type Unzipped } from "fflate";
 import * as pdfjsLib from "pdfjs-dist";
 import { toMarkdownTable } from "./table";
-import type { LineResult, TableCellResult, TableResult } from "./ocrClient";
+import { boundedSize, LIMITS, throwIfAborted, validateFile } from "./limits";
+import type { LineResult, TableCellResult, TableResult } from "./ocrTypes";
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
-
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+  "pdfjs-dist/build/pdf.worker.min.mjs",
+  import.meta.url
+).toString();
 export interface PdfHandle {
   numPages: number;
-  renderPage: (pageNumber: number) => Promise<HTMLCanvasElement>;
+  renderPage: (page: number, signal?: AbortSignal) => Promise<HTMLCanvasElement>;
+  readText: (page: number, signal?: AbortSignal, textOnly?: boolean) => Promise<LineResult[]>;
   destroy: () => void;
 }
-
-export interface DocxExtracted {
+export type EmbeddedImage = { name: string; bytes: Uint8Array; mime: string };
+export type DocxBlock =
+  | { kind: "text"; text: string }
+  | { kind: "table"; table: TableResult }
+  | { kind: "image"; imageIndex: number };
+export type DocxExtracted = {
   lines: LineResult[];
   tables: TableResult[];
   plainText: string;
-  embeddedImages: { name: string; img: HTMLImageElement }[];
-}
+  embeddedImages: EmbeddedImage[];
+  blocks: DocxBlock[];
+  warnings: string[];
+};
 
-/** Opens a PDF file in-browser and returns a page-rendering handle. */
-export async function loadPdfDocument(file: File): Promise<PdfHandle> {
+export async function loadPdfDocument(file: File, signal?: AbortSignal): Promise<PdfHandle> {
+  validateFile(file);
+  throwIfAborted(signal);
   const data = new Uint8Array(await file.arrayBuffer());
-  const doc = await pdfjsLib.getDocument({ data }).promise;
-
+  throwIfAborted(signal);
+  const task = pdfjsLib.getDocument({ data, isEvalSupported: false, maxImageSize: LIMITS.sourcePixels });
+  const abort = () => {
+    void task.destroy();
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  let doc: pdfjsLib.PDFDocumentProxy;
+  try {
+    doc = await task.promise;
+    throwIfAborted(signal);
+  } catch (error) {
+    await task.destroy();
+    throwIfAborted(signal);
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+  }
+  if (doc.numPages > LIMITS.pages) {
+    await doc.destroy();
+    throw new Error("This PDF exceeds 300 pages. Split it into smaller documents.");
+  }
   return {
     numPages: doc.numPages,
-    async renderPage(pageNumber: number): Promise<HTMLCanvasElement> {
+    async renderPage(pageNumber, pageSignal) {
+      throwIfAborted(pageSignal);
       const page = await doc.getPage(pageNumber);
-      const baseVp = page.getViewport({ scale: 1 });
-      const targetMax = 1600;
-      const scale = Math.min(2.2, targetMax / Math.max(1, baseVp.width, baseVp.height));
-      const vp = page.getViewport({ scale: Math.max(1.2, scale) });
-
+      throwIfAborted(pageSignal);
+      const base = page.getViewport({ scale: 1 });
+      const desired = boundedSize(base.width * 2.2, base.height * 2.2);
+      const vp = page.getViewport({
+        scale: Math.min(desired.width / base.width, desired.height / base.height),
+      });
       const canvas = document.createElement("canvas");
-      canvas.width = Math.round(vp.width);
-      canvas.height = Math.round(vp.height);
-      const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
-      page.cleanup();
-      return canvas;
+      canvas.width = Math.max(1, Math.floor(vp.width));
+      canvas.height = Math.max(1, Math.floor(vp.height));
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("Unable to render this PDF page.");
+      const render = page.render({ canvasContext: ctx, viewport: vp, background: "white" });
+      const cancel = () => render.cancel();
+      pageSignal?.addEventListener("abort", cancel, { once: true });
+      try {
+        await render.promise;
+        throwIfAborted(pageSignal);
+        return canvas;
+      } catch (error) {
+        throwIfAborted(pageSignal);
+        throw error;
+      } finally {
+        pageSignal?.removeEventListener("abort", cancel);
+        page.cleanup();
+      }
+    },
+    async readText(pageNumber, pageSignal, textOnly = false) {
+      throwIfAborted(pageSignal);
+      const page = await doc.getPage(pageNumber);
+      try {
+        if (textOnly) {
+          const operators = await page.getOperatorList();
+          throwIfAborted(pageSignal);
+          const imageOperators = [
+            pdfjsLib.OPS.paintImageXObject,
+            pdfjsLib.OPS.paintInlineImageXObject,
+            pdfjsLib.OPS.paintImageMaskXObject,
+            pdfjsLib.OPS.paintImageXObjectRepeat,
+            pdfjsLib.OPS.paintInlineImageXObjectGroup,
+            pdfjsLib.OPS.paintImageMaskXObjectGroup,
+            pdfjsLib.OPS.paintImageMaskXObjectRepeat,
+          ];
+          if (operators.fnArray.some((op) => imageOperators.includes(op))) return [];
+        }
+        const content = await page.getTextContent();
+        throwIfAborted(pageSignal);
+        const lines: LineResult[] = [];
+        let text = "",
+          lastEnd = 0,
+          lastY: number | null = null,
+          lastHeight = 0;
+        const flush = () => {
+          if (text.trim())
+            lines.push({ text: text.trim(), confidence: 1, box: [0, 0, 0, 0], ms: 0, source: "native" });
+          text = "";
+        };
+        for (const item of content.items) {
+          if (!("str" in item)) continue;
+          const x = item.transform[4],
+            y = item.transform[5],
+            height = Math.abs(item.height);
+          if (lastY !== null && Math.abs(lastY - y) > Math.max(height, lastHeight) * 0.5) flush();
+          if (text && x - lastEnd > Math.max(height, lastHeight) * 0.1 && !text.endsWith(" ")) text += " ";
+          text += item.str;
+          lastEnd = x + item.width;
+          lastY = y;
+          lastHeight = height;
+          if (item.hasEOL) flush();
+        }
+        flush();
+        return lines;
+      } finally {
+        page.cleanup();
+      }
     },
     destroy() {
-      doc.destroy().catch(() => {});
+      void doc.destroy().catch(() => {});
     },
   };
 }
@@ -72,12 +156,16 @@ function getParagraphText(pEl: Element): string {
     }
   };
   walk(pEl);
-  return parts.join("").replace(/[ \t]+/g, " ").trim();
+  return parts
+    .join("")
+    .replace(/[ \t]+/g, " ")
+    .trim();
 }
 
 function parseWordTable(tblEl: Element): TableResult | null {
   const trEls = Array.from(tblEl.children).filter((c) => c.localName === "tr");
   if (!trEls.length) return null;
+  if (trEls.length > LIMITS.cells) throw new Error("This table has too many rows.");
 
   type RawCell = {
     row: number;
@@ -103,7 +191,9 @@ function parseWordTable(tblEl: Element): TableResult | null {
 
       const spanAttr = gridSpanEl?.getAttribute("w:val") ?? gridSpanEl?.getAttribute("val");
       const colSpan = Math.max(1, spanAttr ? parseInt(spanAttr, 10) || 1 : 1);
-      const vMergeVal = vMergeEl ? (vMergeEl.getAttribute("w:val") ?? vMergeEl.getAttribute("val") ?? "") : null;
+      const vMergeVal = vMergeEl
+        ? (vMergeEl.getAttribute("w:val") ?? vMergeEl.getAttribute("val") ?? "")
+        : null;
       const vMergeCont = vMergeEl !== null && vMergeVal !== "restart";
 
       const pEls = Array.from(tc.children).filter((c) => c.localName === "p");
@@ -111,6 +201,8 @@ function parseWordTable(tblEl: Element): TableResult | null {
 
       rowArr.push({ row: r, col, rowSpan: 1, colSpan, text, vMergeCont });
       col += colSpan;
+      if (col * trEls.length > LIMITS.cells)
+        throw new Error("This table is too large. Split it before importing.");
     }
     if (col > maxCols) maxCols = col;
     rowsData.push(rowArr);
@@ -157,87 +249,186 @@ function parseWordTable(tblEl: Element): TableResult | null {
   };
 }
 
-function decodeImageBytes(bytes: Uint8Array, mime: string): Promise<HTMLImageElement | null> {
-  return new Promise((resolve) => {
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    const blob = new Blob([copy], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const img = new Image();
-    img.onload = () => {
-      URL.revokeObjectURL(url);
-      resolve(img);
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      resolve(null);
-    };
-    img.src = url;
-  });
+function parseXml(bytes: Uint8Array | undefined, name: string): XMLDocument {
+  if (!bytes) throw new Error("Missing " + name + ". Choose a valid .docx document.");
+  if (bytes.byteLength > LIMITS.xmlBytes)
+    throw new Error("The Word document XML is too large. Split the document before importing.");
+  const doc = new DOMParser().parseFromString(strFromU8(bytes), "application/xml");
+  if (doc.getElementsByTagName("parsererror").length)
+    throw new Error("Invalid XML in " + name + ". Re-save the document in Word and try again.");
+  return doc;
 }
 
-/** Extracts native text, tables, and embedded scan images from a .docx file. */
-export async function loadDocxDocument(file: File): Promise<DocxExtracted> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const archive = unzipSync(bytes);
-
-  const lines: LineResult[] = [];
-  const tables: TableResult[] = [];
-  const blocks: string[] = [];
-
-  const docXmlBytes = archive["word/document.xml"];
-  if (docXmlBytes) {
-    const xmlStr = strFromU8(docXmlBytes);
-    const doc = new DOMParser().parseFromString(xmlStr, "application/xml");
-    const body = doc.getElementsByTagNameNS("*", "body")[0];
-    if (body) {
-      for (let i = 0; i < body.children.length; i++) {
-        const child = body.children[i];
-        if (child.localName === "p") {
-          const text = getParagraphText(child);
-          if (text) {
-            lines.push({ box: [0, 0, 0, 0], text, confidence: 1, ms: 0 });
-            blocks.push(text);
-          }
-        } else if (child.localName === "tbl") {
-          const tbl = parseWordTable(child);
-          if (tbl) {
-            tables.push(tbl);
-            blocks.push(tbl.markdown);
-          }
-        }
+/** Validate every directory entry before any archive payload is inflated. */
+export function validateArchive(bytes: Uint8Array) {
+  let total = 0,
+    count = 0;
+  unzipSync(bytes, {
+    filter(entry) {
+      if (/\.(xml|rels)$/i.test(entry.name) && entry.originalSize > LIMITS.xmlBytes)
+        throw new Error("The Word document XML is too large. Split the document before importing.");
+      total += entry.originalSize;
+      count++;
+      if (total > LIMITS.archiveBytes || count > LIMITS.archiveEntries)
+        throw new Error(
+          "This Word document expands beyond the import limit. Split it into smaller documents."
+        );
+      return false;
+    },
+  });
+}
+export function parseDocxArchive(archive: Unzipped): DocxExtracted {
+  const lines: LineResult[] = [],
+    tables: TableResult[] = [],
+    blocks: DocxBlock[] = [];
+  const embeddedImages: EmbeddedImage[] = [],
+    warnings: string[] = [];
+  const addBlock = (block: DocxBlock) => {
+    if (blocks.length >= LIMITS.blocks)
+      throw new Error("This Word document contains too many content blocks. Split it before importing.");
+    blocks.push(block);
+  };
+  const doc = parseXml(archive["word/document.xml"], "word/document.xml");
+  const body = doc.getElementsByTagNameNS("*", "body")[0];
+  if (!body) throw new Error("This Word document has no document body.");
+  const relationships = new Map<string, string>();
+  if (archive["word/_rels/document.xml.rels"]) {
+    const rels = parseXml(archive["word/_rels/document.xml.rels"], "document relationships");
+    for (const rel of Array.from(rels.getElementsByTagNameNS("*", "Relationship"))) {
+      if (rel.getAttribute("TargetMode") === "External") continue;
+      const path = new URL(rel.getAttribute("Target") ?? "", "https://docx.invalid/word/document.xml");
+      if (path.origin === "https://docx.invalid" && path.pathname.startsWith("/word/media/"))
+        relationships.set(rel.getAttribute("Id") ?? "", decodeURIComponent(path.pathname.slice(1)));
+    }
+  }
+  const imageIndices = new Map<string, number>();
+  const addImage = (relId: string) => {
+    const path = relationships.get(relId),
+      bytes = path ? archive[path] : undefined;
+    if (!path || !bytes) {
+      warnings.push("An embedded image could not be read.");
+      return;
+    }
+    const ext = path.split(".").pop()?.toLowerCase() ?? "";
+    const mime = (
+      {
+        png: "image/png",
+        jpg: "image/jpeg",
+        jpeg: "image/jpeg",
+        webp: "image/webp",
+        bmp: "image/bmp",
+        gif: "image/gif",
+      } as Record<string, string>
+    )[ext];
+    if (!mime) {
+      warnings.push("An embedded " + ext.toUpperCase() + " image is unsupported. Convert it to PNG or JPEG.");
+      return;
+    }
+    let index = imageIndices.get(path);
+    if (index === undefined) {
+      index = embeddedImages.length;
+      imageIndices.set(path, index);
+      embeddedImages.push({ name: path.split("/").pop()!, bytes, mime });
+    }
+    addBlock({ kind: "image", imageIndex: index });
+  };
+  const addParagraph = (paragraph: Element) => {
+    let text = "";
+    const flush = () => {
+      if (text.trim()) {
+        const clean = text.trim();
+        lines.push({ box: [0, 0, 0, 0], text: clean, confidence: 1, ms: 0, source: "native" });
+        addBlock({ kind: "text", text: clean });
       }
-    }
-  }
-
-  // Extract any embedded images (e.g., scanned pages pasted inside a .docx)
-  const mediaEntries = Object.keys(archive)
-    .filter((k) => /^word\/media\/.+\.(png|jpe?g|webp|bmp|gif)$/i.test(k))
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-
-  const embeddedImages: { name: string; img: HTMLImageElement }[] = [];
-  for (const key of mediaEntries) {
-    const ext = key.split(".").pop()?.toLowerCase() ?? "png";
-    const mime =
-      ext === "jpg" || ext === "jpeg"
-        ? "image/jpeg"
-        : ext === "webp"
-          ? "image/webp"
-          : ext === "gif"
-            ? "image/gif"
-            : ext === "bmp"
-              ? "image/bmp"
-              : "image/png";
-    const img = await decodeImageBytes(archive[key], mime);
-    if (img && img.naturalWidth >= 40 && img.naturalHeight >= 24) {
-      embeddedImages.push({ name: key.split("/").pop() || key, img });
-    }
-  }
-
+      text = "";
+    };
+    const walk = (el: Element) => {
+      if (el.localName === "t") text += el.textContent ?? "";
+      else if (el.localName === "tab") text += "\t";
+      else if (el.localName === "br" || el.localName === "cr") text += "\n";
+      else if (el.localName === "blip" || el.localName === "imagedata") {
+        flush();
+        addImage(el.getAttribute("r:embed") ?? el.getAttribute("r:id") ?? "");
+      } else for (const child of Array.from(el.children)) walk(child);
+    };
+    walk(paragraph);
+    flush();
+  };
+  const walkBody = (el: Element) => {
+    if (el.localName === "p") addParagraph(el);
+    else if (el.localName === "tbl") {
+      const table = parseWordTable(el);
+      if (table) {
+        tables.push(table);
+        addBlock({ kind: "table", table });
+      }
+      for (const image of Array.from(el.getElementsByTagNameNS("*", "blip")))
+        addImage(image.getAttribute("r:embed") ?? "");
+    } else for (const child of Array.from(el.children)) walkBody(child);
+  };
+  walkBody(body);
+  if (Object.keys(archive).some((p) => /^word\/(header|footer)\d+\.xml$/.test(p)))
+    warnings.push("Headers and footers are not included in Word extraction.");
   return {
     lines,
     tables,
-    plainText: blocks.join("\n\n"),
+    blocks,
     embeddedImages,
+    warnings: [...new Set(warnings)],
+    plainText: blocks
+      .map((b) =>
+        b.kind === "text" ? b.text : b.kind === "table" ? b.table.markdown : "[Embedded scan · OCR pending]"
+      )
+      .join("\n\n"),
   };
+}
+export async function loadDocxDocument(file: File, signal?: AbortSignal): Promise<DocxExtracted> {
+  validateFile(file);
+  throwIfAborted(signal);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  throwIfAborted(signal);
+  validateArchive(bytes);
+  const archive = await new Promise<Unzipped>((resolve, reject) => {
+    const abort = () => {
+      terminate();
+      reject(signal?.reason ?? new DOMException("Cancelled", "AbortError"));
+    };
+    const terminate = unzip(bytes, (error, result) => {
+      signal?.removeEventListener("abort", abort);
+      if (error) reject(error);
+      else resolve(result);
+    });
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+  throwIfAborted(signal);
+  return parseDocxArchive(archive);
+}
+export function decodeImage(source: Blob, signal?: AbortSignal): Promise<HTMLImageElement> {
+  throwIfAborted(signal);
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(source),
+      img = new Image();
+    const cleanup = () => {
+      URL.revokeObjectURL(url);
+      signal?.removeEventListener("abort", abort);
+      img.onload = img.onerror = null;
+    };
+    const abort = () => {
+      cleanup();
+      img.src = "";
+      reject(signal?.reason ?? new DOMException("Cancelled", "AbortError"));
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    img.onload = () => {
+      cleanup();
+      if (img.naturalWidth * img.naturalHeight > LIMITS.sourcePixels)
+        reject(new Error("This image exceeds 50 megapixels. Resize it before importing."));
+      else resolve(img);
+    };
+    img.onerror = () => {
+      cleanup();
+      reject(new Error("This image could not be decoded. Choose a PNG or JPEG copy."));
+    };
+    img.src = url;
+  });
 }
