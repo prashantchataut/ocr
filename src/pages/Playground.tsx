@@ -644,25 +644,32 @@ export default function Playground() {
                     <div className="overflow-x-auto">
                       <table className="w-full text-left border-collapse font-deva text-[14px]">
                         <tbody>
-                          {t.grid.map((row, ri) => (
-                            <tr
-                              key={ri}
-                              className="border-b last:border-b-0 border-zinc-100 dark:border-zinc-800/80"
-                            >
-                              {row.map((cell, ci) => (
-                                <td
-                                  key={ci}
-                                  className={`px-2.5 py-1.5 border-r last:border-r-0 border-zinc-100 dark:border-zinc-800/80 whitespace-nowrap ${
-                                    ri === 0
-                                      ? "font-medium bg-zinc-50/50 dark:bg-zinc-900/40 text-zinc-950 dark:text-zinc-100"
-                                      : "text-zinc-800 dark:text-zinc-200"
-                                  }`}
-                                >
-                                  {cell || <span className="text-zinc-300 dark:text-zinc-700">—</span>}
-                                </td>
-                              ))}
-                            </tr>
-                          ))}
+                          {Array.from({ length: t.rows }, (_, ri) => {
+                            const rowCells = t.cells.filter((c) => c.row === ri);
+                            return (
+                              <tr
+                                key={ri}
+                                className="border-b last:border-b-0 border-zinc-100 dark:border-zinc-800/80"
+                              >
+                                {rowCells.map((cell) => (
+                                  <td
+                                    key={`${cell.row}-${cell.col}`}
+                                    rowSpan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
+                                    colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}
+                                    className={`px-2.5 py-1.5 border-r last:border-r-0 border-zinc-100 dark:border-zinc-800/80 whitespace-nowrap align-middle ${
+                                      cell.colSpan > 1 ? "text-center" : ""
+                                    } ${
+                                      ri === 0
+                                        ? "font-medium bg-zinc-50/50 dark:bg-zinc-900/40 text-zinc-950 dark:text-zinc-100"
+                                        : "text-zinc-800 dark:text-zinc-200"
+                                    }`}
+                                  >
+                                    {cell.text || <span className="text-zinc-300 dark:text-zinc-700">—</span>}
+                                  </td>
+                                ))}
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>

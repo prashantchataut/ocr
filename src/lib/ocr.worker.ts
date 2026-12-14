@@ -20,7 +20,21 @@ import { boxInsideTables, detectTables, toMarkdownTable } from "./table";
 
 export type LayoutMode = "auto" | "notebook" | "line" | "scene";
 export type LineResult = { box: Box; text: string; confidence: number; ms: number; isTableCell?: boolean };
-export type TableResult = { box: Box; rows: number; cols: number; grid: string[][]; markdown: string };
+export type TableCellResult = {
+  row: number;
+  col: number;
+  rowSpan: number;
+  colSpan: number;
+  text: string;
+};
+export type TableResult = {
+  box: Box;
+  rows: number;
+  cols: number;
+  grid: string[][];
+  cells: TableCellResult[];
+  markdown: string;
+};
 
 type Geometry = { height: number; wstretch: number; wmax: number };
 type Groups = {
@@ -631,31 +645,48 @@ async function checkCached(baseUrl: string): Promise<boolean> {
           }
         }
 
-        // 3. Recognize each table cell-by-cell on gridline-erased cleanGray
+        // 3. Recognize each table cell-by-cell (preserving colSpan/rowSpan & multi-line merged cells)
         for (let ti = 0; ti < detectedTables.length; ti++) {
           const tbl = detectedTables[ti];
           const grid: string[][] = Array.from({ length: tbl.rows }, () => Array(tbl.cols).fill(""));
-          const nonEmpty = tbl.cells.filter((c) => c.cropBox !== null);
+          const cellResults: TableCellResult[] = [];
+          const nonEmptyCount = tbl.cells.filter((c) => c.cropBoxes.length > 0).length;
+          let doneCells = 0;
 
-          for (let ci = 0; ci < nonEmpty.length; ci++) {
+          for (const cell of tbl.cells) {
             if (latestJobId !== jobId) return;
-            const cell = nonEmpty[ci];
-            post({
-              type: "status",
-              jobId,
-              text: `Reading table ${ti + 1}/${detectedTables.length} · cell ${ci + 1}/${nonEmpty.length}…`,
-            });
-            const line = await recognizeBox(model, cleanGray, width, height, cell.cropBox!, true);
-            if (latestJobId !== jobId) return;
-            if (keepLine(line)) {
-              grid[cell.row][cell.col] = line.text;
-              results.push(line);
-              post({ type: "line", jobId, line });
+            const parts: string[] = [];
+            if (cell.cropBoxes.length > 0) {
+              doneCells++;
+              post({
+                type: "status",
+                jobId,
+                text: `Reading table ${ti + 1}/${detectedTables.length} · cell ${doneCells}/${nonEmptyCount}…`,
+              });
+              for (const crop of cell.cropBoxes) {
+                if (latestJobId !== jobId) return;
+                const line = await recognizeBox(model, cleanGray, width, height, crop, true);
+                if (latestJobId !== jobId) return;
+                if (keepLine(line)) {
+                  parts.push(line.text);
+                  results.push(line);
+                  post({ type: "line", jobId, line });
+                }
+              }
             }
+            const text = parts.join(" ").trim();
+            grid[cell.row][cell.col] = text;
+            cellResults.push({
+              row: cell.row,
+              col: cell.col,
+              rowSpan: cell.rowSpan,
+              colSpan: cell.colSpan,
+              text,
+            });
           }
 
           const markdown = toMarkdownTable(grid);
-          const tRes: TableResult = { box: tbl.box, rows: tbl.rows, cols: tbl.cols, grid, markdown };
+          const tRes: TableResult = { box: tbl.box, rows: tbl.rows, cols: tbl.cols, grid, cells: cellResults, markdown };
           tableResults.push(tRes);
           docBlocks.push({ y: tbl.box[1], text: markdown });
           post({ type: "table", jobId, table: tRes });

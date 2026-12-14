@@ -1,15 +1,19 @@
-/* Pure typed-array bordered-table detector and gridline eraser.
-   Finds rectangular grid tables via horizontal/vertical run-length projection,
-   erases gridlines from the working grayscale buffer, and extracts tight ink crops
-   per cell so single-character cells are never dropped by the text detector. */
+/* Pure typed-array bordered-table detector, merged-cell (colspan/rowspan) resolver,
+   and selective gridline eraser.
+   Detects rectangular tables (including light-gray borders) via horizontal/vertical
+   run-length projection, verifies each internal cell edge with continuous-run checks
+   so merged cells are never sliced or erased, and extracts clean line crops inside
+   every cell (including multi-line merged cells and tiny punctuation cells). */
 
 import type { Box } from "./detect";
 
 export interface TableCellBox {
   row: number;
   col: number;
+  rowSpan: number;
+  colSpan: number;
   cellBox: Box;
-  cropBox: Box | null; // null if cell is empty
+  cropBoxes: Box[]; // 0 = empty cell, 1 = single-line cell, 2+ = multi-line merged cell
 }
 
 export interface DetectedTable {
@@ -79,7 +83,7 @@ function findHorizontalLines(dark: Uint8Array, W: number, H: number, minLen: num
   return segs;
 }
 
-/** Detects vertical dark lines that genuinely bridge from `y0` to `y1` inside [x0..x1]. */
+/** Detects vertical dark lines that bridge from `y0` to `y1` inside [x0..x1]. */
 function findVerticalLinesInBand(
   dark: Uint8Array,
   W: number,
@@ -90,8 +94,8 @@ function findVerticalLinesInBand(
   requireEndpoints = false
 ): number[] {
   const bandH = y1 - y0 + 1;
-  if (bandH < 16) return [];
-  const minRun = Math.max(14, Math.floor(bandH * (requireEndpoints ? 0.8 : 0.65)));
+  if (bandH < 14) return [];
+  const minRun = Math.max(12, Math.floor(bandH * (requireEndpoints ? 0.85 : 0.55)));
   const xs: number[] = [];
   for (let x = x0; x <= x1; x++) {
     let bestRun = 0;
@@ -114,13 +118,13 @@ function findVerticalLinesInBand(
         }
       } else {
         gap++;
-        if (gap > 3) {
+        if (gap > 2) {
           cur = 0;
         }
       }
     }
     if (bestRun >= minRun) {
-      if (!requireEndpoints || (bestStart <= y0 + 6 && bestEnd >= y1 - 6)) {
+      if (!requireEndpoints || (bestStart <= y0 + 4 && bestEnd >= y1 - 4)) {
         xs.push(x);
       }
     }
@@ -128,15 +132,165 @@ function findVerticalLinesInBand(
   return clusterPositions(xs, 6);
 }
 
-/** Groups horizontal segments into contiguous table bands based on X-overlap and vertical connectivity. */
+/** Checks whether a continuous dark horizontal border exists along a single row near `y` across [x0..x1]. */
+function hasHorizontalBorder(dark: Uint8Array, W: number, H: number, y: number, x0: number, x1: number): boolean {
+  const sx = Math.min(x1, x0 + 3);
+  const ex = Math.max(sx, x1 - 3);
+  const span = ex - sx + 1;
+  if (span < 6) return true;
+  let bestRun = 0;
+  for (let dy = -2; dy <= 2; dy++) {
+    const yy = y + dy;
+    if (yy < 0 || yy >= H) continue;
+    const off = yy * W;
+    let cur = 0;
+    let gap = 0;
+    for (let x = sx; x <= ex; x++) {
+      if (dark[off + x]) {
+        cur++;
+        gap = 0;
+        if (cur > bestRun) bestRun = cur;
+      } else {
+        gap++;
+        if (gap > 2) cur = 0;
+      }
+    }
+  }
+  return bestRun / span >= 0.8;
+}
+
+/** Checks whether a continuous dark vertical border exists along a single column near `x` across [y0..y1]. */
+function hasVerticalBorder(dark: Uint8Array, W: number, x: number, y0: number, y1: number): boolean {
+  const sy = Math.min(y1, y0 + 2);
+  const ey = Math.max(sy, y1 - 2);
+  const span = ey - sy + 1;
+  if (span < 6) return true;
+  let bestRun = 0;
+  for (let dx = -2; dx <= 2; dx++) {
+    const xx = x + dx;
+    if (xx < 0 || xx >= W) continue;
+    let cur = 0;
+    let gap = 0;
+    for (let y = sy; y <= ey; y++) {
+      if (dark[y * W + xx]) {
+        cur++;
+        gap = 0;
+        if (cur > bestRun) bestRun = cur;
+      } else {
+        gap++;
+        if (gap > 2) cur = 0;
+      }
+    }
+  }
+  return bestRun / span >= 0.8;
+}
+
+/** Extracts 1 or more tight text-line crops inside a cell region on cleanGray. */
+function extractCellLineCrops(
+  cleanGray: Float32Array,
+  W: number,
+  cx0: number,
+  cy0: number,
+  cx1: number,
+  cy1: number
+): Box[] {
+  const cw = cx1 - cx0 + 1;
+  const ch = cy1 - cy0 + 1;
+  if (cw < 6 || ch < 8) return [];
+
+  // Project ink counts per row to detect stacked lines inside tall / rowspan cells
+  const rowCounts = new Int32Array(ch);
+  let totalInk = 0;
+  for (let dy = 0; dy < ch; dy++) {
+    const off = (cy0 + dy) * W;
+    let c = 0;
+    for (let x = cx0; x <= cx1; x++) {
+      if (cleanGray[off + x] < 195) c++;
+    }
+    rowCounts[dy] = c;
+    totalInk += c;
+  }
+  // Allow tiny punctuation cells like '.' or ',' (>= 4 dark pixels)
+  if (totalInk < 4) return [];
+
+  // Find contiguous vertical ink bands separated by >= 3px blank gaps
+  const bands: [number, number][] = [];
+  let inBand = false;
+  let bStart = 0;
+  let zeroRun = 0;
+  for (let dy = 0; dy < ch; dy++) {
+    if (rowCounts[dy] > 0) {
+      if (!inBand) {
+        inBand = true;
+        bStart = dy;
+      }
+      zeroRun = 0;
+    } else if (inBand) {
+      zeroRun++;
+      if (zeroRun >= 3) {
+        bands.push([bStart, dy - zeroRun]);
+        inBand = false;
+      }
+    }
+  }
+  if (inBand) bands.push([bStart, ch - 1 - zeroRun]);
+  if (!bands.length) return [];
+
+  // Merge tiny stray fragments (e.g. a floating Devanagari top matra / dot) into the nearest main line band
+  const mergedBands: [number, number][] = [];
+  for (const b of bands) {
+    const bh = b[1] - b[0] + 1;
+    if (mergedBands.length && (bh < 6 || b[0] - mergedBands[mergedBands.length - 1][1] <= 4)) {
+      mergedBands[mergedBands.length - 1][1] = b[1];
+    } else {
+      mergedBands.push([b[0], b[1]]);
+    }
+  }
+
+  // Only keep multiple bands if there are genuinely >= 2 substantial lines (height >= 9px each)
+  const finalBands: [number, number][] =
+    mergedBands.length > 1 && mergedBands.every(([s, e]) => e - s + 1 >= 9)
+      ? mergedBands
+      : [[mergedBands[0][0], mergedBands[mergedBands.length - 1][1]]];
+
+  const crops: Box[] = [];
+  for (const [bs, be] of finalBands) {
+    const y0 = cy0 + bs;
+    const y1 = cy0 + be;
+    let ix0 = cx1, ix1 = cx0;
+    let ink = 0;
+    for (let y = y0; y <= y1; y++) {
+      const off = y * W;
+      for (let x = cx0; x <= cx1; x++) {
+        if (cleanGray[off + x] < 195) {
+          ink++;
+          if (x < ix0) ix0 = x;
+          if (x > ix1) ix1 = x;
+        }
+      }
+    }
+    if (ink < 4 || ix1 < ix0) continue;
+    const inkH = Math.max(10, y1 - y0 + 1);
+    const px = Math.round(inkH * 0.45);
+    const py = Math.round(inkH * 0.22);
+    const bx0 = Math.max(cx0 - 1, ix0 - px);
+    const by0 = Math.max(cy0 - 1, y0 - py);
+    const bx1 = Math.min(cx1 + 1, ix1 + px);
+    const by1 = Math.min(cy1 + 1, y1 + py);
+    crops.push([bx0, by0, Math.max(6, bx1 - bx0 + 1), Math.max(8, by1 - by0 + 1)]);
+  }
+  return crops;
+}
+
+/** Groups horizontal segments into contiguous table bands and resolves merged cells (colspan/rowspan). */
 export function detectTables(gray: Float32Array, W: number, H: number): {
   tables: DetectedTable[];
   cleanGray: Float32Array;
 } {
   const cleanGray = new Float32Array(gray);
   const dark = new Uint8Array(W * H);
-  // Flattened paper is ~250; dark ink / gridlines are < 175
-  for (let i = 0; i < W * H; i++) dark[i] = gray[i] < 175 ? 1 : 0;
+  // Flattened paper is ~250; black & light-gray gridlines (#B8B8B8) are < 185
+  for (let i = 0; i < W * H; i++) dark[i] = gray[i] < 185 ? 1 : 0;
 
   const minHLine = Math.max(80, Math.floor(W * 0.22));
   const hRaw = findHorizontalLines(dark, W, H, minHLine);
@@ -163,13 +317,12 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
     if (!merged) hMerged.push({ ...s });
   }
 
-  // Keep only substantial horizontal lines (>= 28% width) after collinear merging
+  // Keep substantial horizontal lines (>= 28% width) after collinear merging
   const hLines = hMerged
     .filter((s) => s.end - s.start + 1 >= Math.max(100, Math.floor(W * 0.28)))
     .sort((a, b) => a.pos - b.pos);
   if (hLines.length < 3) return { tables: [], cleanGray };
 
-  // Group horizontal lines that share similar X-span AND are bridged end-to-end by vertical border lines
   const used = new Uint8Array(hLines.length);
   const tables: DetectedTable[] = [];
 
@@ -186,9 +339,8 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
       const overlap = Math.min(gx1, cand.end) - Math.max(gx0, cand.start);
       const minSpan = Math.min(gx1 - gx0, cand.end - cand.start);
       const dy = cand.pos - last.pos;
-      if (overlap < 0.7 * minSpan || dy < 12 || dy > H * 0.25) continue;
+      if (overlap < 0.7 * minSpan || dy < 12 || dy > H * 0.6) continue;
 
-      // Verify vertical gridlines bridge directly from `last.pos` to `cand.pos`
       const vBetween = findVerticalLinesInBand(
         dark,
         W,
@@ -205,94 +357,139 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
       }
     }
 
-    if (groupIdx.length < 3) continue; // Need at least 2 rows (3 horizontal borders)
+    if (groupIdx.length < 3) continue;
 
     const rowYs = clusterPositions(
       groupIdx.map((idx) => hLines[idx].pos),
       6
     );
+    const nRows = rowYs.length - 1;
     const y0 = rowYs[0];
     const y1 = rowYs[rowYs.length - 1];
-    const colXs = findVerticalLinesInBand(dark, W, Math.max(0, gx0 - 5), Math.min(W - 1, gx1 + 5), y0, y1, false);
-    if (colXs.length < 3) continue; // Need at least 2 columns (3 vertical borders)
 
-    // Only mark lines as used once the table is confirmed valid
+    // Collect candidate vertical dividers and require multi-row consensus for 3+ row tables
+    const allVXs: number[] = [
+      ...findVerticalLinesInBand(dark, W, Math.max(0, gx0 - 5), Math.min(W - 1, gx1 + 5), y0, y1, false),
+    ];
+    for (let r = 0; r < nRows; r++) {
+      const rv = findVerticalLinesInBand(
+        dark,
+        W,
+        Math.max(0, gx0 - 5),
+        Math.min(W - 1, gx1 + 5),
+        rowYs[r],
+        rowYs[r + 1],
+        true
+      );
+      for (const vx of rv) allVXs.push(vx);
+    }
+    const candXs = clusterPositions(allVXs, 6);
+    const minRowsForCol = nRows >= 3 ? 2 : 1;
+    const colXs = candXs.filter((vx) => {
+      let count = 0;
+      for (let r = 0; r < nRows; r++) {
+        if (hasVerticalBorder(dark, W, vx, rowYs[r], rowYs[r + 1])) count++;
+      }
+      return count >= minRowsForCol;
+    });
+    if (colXs.length < 3) continue;
+
     for (const idx of groupIdx) used[idx] = 1;
 
-    // Erase horizontal & vertical gridlines from cleanGray inside this table (paper = 250)
-    const padErase = 3;
-    for (const ry of rowYs) {
-      for (let yy = Math.max(0, ry - padErase); yy <= Math.min(H - 1, ry + padErase); yy++) {
-        for (let xx = Math.max(0, colXs[0] - padErase); xx <= Math.min(W - 1, colXs[colXs.length - 1] + padErase); xx++) {
-          cleanGray[yy * W + xx] = 250;
+    const nCols = colXs.length - 1;
+
+    // Determine exact presence of every horizontal & vertical border segment
+    const hBorder: boolean[][] = Array.from({ length: nRows + 1 }, (_, r) =>
+      Array.from({ length: nCols }, (_, c) =>
+        r === 0 || r === nRows ? true : hasHorizontalBorder(dark, W, H, rowYs[r], colXs[c], colXs[c + 1])
+      )
+    );
+    const vBorder: boolean[][] = Array.from({ length: nRows }, (_, r) =>
+      Array.from({ length: nCols + 1 }, (_, c) =>
+        c === 0 || c === nCols ? true : hasVerticalBorder(dark, W, colXs[c], rowYs[r], rowYs[r + 1])
+      )
+    );
+
+    // Selectively erase ONLY borders that actually exist (thin ±2px pad protects matras in compact rows)
+    const padErase = 2;
+    for (let r = 0; r <= nRows; r++) {
+      const ry = rowYs[r];
+      for (let c = 0; c < nCols; c++) {
+        if (!hBorder[r][c]) continue;
+        for (let yy = Math.max(0, ry - padErase); yy <= Math.min(H - 1, ry + padErase); yy++) {
+          for (let xx = Math.max(0, colXs[c] - padErase); xx <= Math.min(W - 1, colXs[c + 1] + padErase); xx++) {
+            cleanGray[yy * W + xx] = 250;
+          }
         }
       }
     }
-    for (const cx of colXs) {
-      for (let yy = Math.max(0, y0 - padErase); yy <= Math.min(H - 1, y1 + padErase); yy++) {
-        for (let xx = Math.max(0, cx - padErase); xx <= Math.min(W - 1, cx + padErase); xx++) {
-          cleanGray[yy * W + xx] = 250;
+    for (let r = 0; r < nRows; r++) {
+      for (let c = 0; c <= nCols; c++) {
+        if (!vBorder[r][c]) continue;
+        const cx = colXs[c];
+        for (let yy = Math.max(0, rowYs[r] - padErase); yy <= Math.min(H - 1, rowYs[r + 1] + padErase); yy++) {
+          for (let xx = Math.max(0, cx - padErase); xx <= Math.min(W - 1, cx + padErase); xx++) {
+            cleanGray[yy * W + xx] = 250;
+          }
         }
       }
     }
 
-    // Build cell crops tightly around ink inside each cell
+    // Merge adjacent cells lacking an internal border into proper rectangular colSpan/rowSpan cells
+    const visited: boolean[][] = Array.from({ length: nRows }, () => Array(nCols).fill(false));
     const cells: TableCellBox[] = [];
-    for (let r = 0; r < rowYs.length - 1; r++) {
-      for (let c = 0; c < colXs.length - 1; c++) {
-        const cx0 = colXs[c] + 3;
-        const cy0 = rowYs[r] + 3;
-        const cx1 = colXs[c + 1] - 3;
-        const cy1 = rowYs[r + 1] - 3;
-        const cw = cx1 - cx0;
-        const ch = cy1 - cy0;
-        const cellBox: Box = [colXs[c], rowYs[r], colXs[c + 1] - colXs[c], rowYs[r + 1] - rowYs[r]];
 
-        if (cw < 6 || ch < 8) {
-          cells.push({ row: r, col: c, cellBox, cropBox: null });
-          continue;
+    for (let r = 0; r < nRows; r++) {
+      for (let c = 0; c < nCols; c++) {
+        if (visited[r][c]) continue;
+
+        let colSpan = 1;
+        while (c + colSpan < nCols && !visited[r][c + colSpan] && !vBorder[r][c + colSpan]) {
+          colSpan++;
         }
 
-        let ix0 = cx1, iy0 = cy1, ix1 = cx0, iy1 = cy0;
-        let inkCount = 0;
-        for (let yy = cy0; yy <= cy1; yy++) {
-          const off = yy * W;
-          for (let xx = cx0; xx <= cx1; xx++) {
-            if (cleanGray[off + xx] < 195) {
-              inkCount++;
-              if (xx < ix0) ix0 = xx;
-              if (xx > ix1) ix1 = xx;
-              if (yy < iy0) iy0 = yy;
-              if (yy > iy1) iy1 = yy;
+        let rowSpan = 1;
+        while (r + rowSpan < nRows) {
+          let canExtend = true;
+          for (let cc = c; cc < c + colSpan; cc++) {
+            if (visited[r + rowSpan][cc] || hBorder[r + rowSpan][cc]) {
+              canExtend = false;
+              break;
             }
+          }
+          if (canExtend && colSpan > 1) {
+            for (let cc = c + 1; cc < c + colSpan; cc++) {
+              if (vBorder[r + rowSpan][cc]) {
+                canExtend = false;
+                break;
+              }
+            }
+          }
+          if (!canExtend) break;
+          rowSpan++;
+        }
+
+        for (let rr = r; rr < r + rowSpan; rr++) {
+          for (let cc = c; cc < c + colSpan; cc++) {
+            visited[rr][cc] = true;
           }
         }
 
-        if (inkCount < 8 || ix1 < ix0 || iy1 < iy0) {
-          cells.push({ row: r, col: c, cellBox, cropBox: null });
-        } else {
-          // Generous horizontal padding so single-character cells have clean margins around Devanagari matras
-          const inkH = Math.max(10, iy1 - iy0 + 1);
-          const px = Math.round(inkH * 0.45);
-          const py = Math.round(inkH * 0.25);
-          const bx0 = Math.max(cx0 - 1, ix0 - px);
-          const by0 = Math.max(cy0 - 1, iy0 - py);
-          const bx1 = Math.min(cx1 + 1, ix1 + px);
-          const by1 = Math.min(cy1 + 1, iy1 + py);
-          cells.push({
-            row: r,
-            col: c,
-            cellBox,
-            cropBox: [bx0, by0, Math.max(6, bx1 - bx0 + 1), Math.max(8, by1 - by0 + 1)],
-          });
-        }
+        const x0Cell = colXs[c];
+        const y0Cell = rowYs[r];
+        const x1Cell = colXs[c + colSpan];
+        const y1Cell = rowYs[r + rowSpan];
+        const cellBox: Box = [x0Cell, y0Cell, x1Cell - x0Cell, y1Cell - y0Cell];
+        const cropBoxes = extractCellLineCrops(cleanGray, W, x0Cell + 2, y0Cell + 2, x1Cell - 2, y1Cell - 2);
+
+        cells.push({ row: r, col: c, rowSpan, colSpan, cellBox, cropBoxes });
       }
     }
 
     tables.push({
       box: [colXs[0], y0, colXs[colXs.length - 1] - colXs[0], y1 - y0],
-      rows: rowYs.length - 1,
-      cols: colXs.length - 1,
+      rows: nRows,
+      cols: nCols,
       rowYs,
       colXs,
       cells,
