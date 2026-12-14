@@ -918,7 +918,7 @@ export default function Playground() {
                 disabled={!plainText}
                 className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-[12px] font-medium text-zinc-700 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700 hover:text-zinc-950 dark:hover:text-white disabled:opacity-40 transition-colors cursor-pointer"
               >
-                {tables.length > 0 || allPagesDone ? ".md" : ".txt"}
+                {tables.length > 0 || allPagesDone || (outputView === "citizenship" && citizenshipCards.length > 0) ? ".md" : ".txt"}
               </button>
             </div>
           </div>

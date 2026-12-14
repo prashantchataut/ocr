@@ -51,12 +51,22 @@ export function isCitizenshipDocument(lines: LineResult[]): boolean {
   return hits >= 2 || joined.includes("नागरिकताको प्रमाणपत्र");
 }
 
+function isPlaceholder(s: string): boolean {
+  const t = s.replace(/[\s.\-–—_:：/]+/g, "");
+  if (!t) return true;
+  if (/^[xX×*]+$/.test(t)) return true;
+  // Reject lone combining diacritics / matras with no base letter or digit
+  if (!/[\u0904-\u0939\u0958-\u0961\u0966-\u096FA-Za-z0-9]/.test(t)) return true;
+  return false;
+}
+
 function cleanVal(s: string): string {
-  return s
+  const out = s
     .replace(/^[:：.\-–—\s]+/, "")
     .replace(/[:：.\s]+$/, "")
     .replace(/\s+/g, " ")
     .trim();
+  return isPlaceholder(out) ? "" : out;
 }
 
 function stripAfter(text: string, regex: RegExp): string {
@@ -255,11 +265,11 @@ function parseSingleCard(cardLines: LineResult[], index: number): CitizenshipCar
       }
     }
 
-    // Date of Birth (जन्म मिति)
-    if (/जन्म\s*मिति|साल.*महिना.*गते/.test(t) && !card.dateOfBirth) {
-      let dob = stripAfter(t, /जन्म\s*मिति\s*[:：\-]?/);
-      if (!dob) dob = findRightValue(line, cardLines);
-      if (dob) card.dateOfBirth = dob;
+    // Date of Birth (जन्म मिति) — must contain at least one digit so stray marks never match
+    if (/जन्म\s*मिति|साल.*महिना|महिना.*गते/.test(t) && !card.dateOfBirth) {
+      let dob = /जन्म\s*मिति/.test(t) ? stripAfter(t, /जन्म\s*मिति\s*[:：\-]?/) : cleanVal(t);
+      if (!/[०-९0-9]/.test(dob)) dob = findRightValue(line, cardLines);
+      if (/[०-९0-9]/.test(dob)) card.dateOfBirth = dob;
     }
 
     // Father (बाबुको नाम थर)
