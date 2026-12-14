@@ -24,7 +24,7 @@
     "@types/node": "^22.19.17",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
-    "@tailwindcss/oxide": "^4.1.17",
+    "@vitejs/plugin-react": "^5.0.0",
     "tailwindcss": "^4.1.17",
     "typescript": "^5.9.3",
     "vite": "^7.3.7"
