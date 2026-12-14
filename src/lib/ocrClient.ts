@@ -1,6 +1,6 @@
-import type { LayoutMode, LineResult, TableResult } from "./ocr.worker";
+import type { LayoutMode, LineResult, TableCellResult, TableResult } from "./ocr.worker";
 
-export type { LayoutMode, LineResult, TableResult };
+export type { LayoutMode, LineResult, TableCellResult, TableResult };
 
 export interface RunCallbacks {
   onStatus: (text: string, downloadPct?: number | null, cached?: boolean) => void;

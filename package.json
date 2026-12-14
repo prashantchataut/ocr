@@ -13,7 +13,9 @@
     "@fontsource/inter": "^5.2.5",
     "@fontsource/jetbrains-mono": "^5.2.5",
     "@fontsource/mukta": "^5.2.5",
+    "fflate": "^0.8.2",
     "onnxruntime-web": "^1.21.0",
+    "pdfjs-dist": "^4.10.38",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
@@ -22,7 +24,7 @@
     "@types/node": "^22.19.17",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
-    "@vitejs/plugin-react": "^5.1.1",
+    "@tailwindcss/oxide": "^4.1.17",
     "tailwindcss": "^4.1.17",
     "typescript": "^5.9.3",
     "vite": "^7.3.7"
