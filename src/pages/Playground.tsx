@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ocrClient, type LayoutMode, type LineResult, type TableResult } from "../lib/ocrClient";
 import type { PdfHandle } from "../lib/document";
+import { formatCitizenshipMarkdown, parseCitizenshipCards, type CitizenshipCard } from "../lib/citizenship";
 
-type OutputView = "lines" | "tables" | "plain";
+type OutputView = "lines" | "tables" | "citizenship" | "plain";
 
 type DocDeck =
   | { kind: "pdf"; handle: PdfHandle; totalPages: number }
@@ -184,8 +185,10 @@ export default function Playground() {
           setLines(finalLines);
           setTables(finalTables);
           setDocPlainText(plain);
-          if (finalTables.length > 0) setOutputView("tables");
-          else setOutputView((v) => (v === "tables" ? "lines" : v));
+          const detectedCards = parseCitizenshipCards(finalLines);
+          if (detectedCards.length > 0) setOutputView("citizenship");
+          else if (finalTables.length > 0) setOutputView("tables");
+          else setOutputView((v) => (v === "tables" || v === "citizenship" ? "lines" : v));
           setTotalMs(ms);
           setBusy(false);
           setStatus("");
@@ -494,7 +497,11 @@ export default function Playground() {
     );
   };
 
-  const plainText = docPlainText || lines.map((l) => l.text).join("\n");
+  const citizenshipCards: CitizenshipCard[] = useMemo(() => parseCitizenshipCards(lines), [lines]);
+  const plainText =
+    outputView === "citizenship" && citizenshipCards.length > 0
+      ? formatCitizenshipMarkdown(citizenshipCards)
+      : docPlainText || lines.map((l) => l.text).join("\n");
   const avgConf = lines.length
     ? Math.round((lines.reduce((s, l) => s + l.confidence, 0) / lines.length) * 100)
     : 0;
@@ -509,7 +516,7 @@ export default function Playground() {
 
   const handleDownload = () => {
     if (!plainText) return;
-    const isMd = tables.length > 0 || allPagesDone;
+    const isMd = tables.length > 0 || allPagesDone || (outputView === "citizenship" && citizenshipCards.length > 0);
     const ext = isMd ? ".md" : ".txt";
     const mime = isMd ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8";
     const blob = new Blob([plainText], { type: mime });
@@ -870,6 +877,19 @@ export default function Playground() {
                   Tables ({tables.length})
                 </button>
               )}
+              {citizenshipCards.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setOutputView("citizenship")}
+                  className={`px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
+                    outputView === "citizenship"
+                      ? "bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950"
+                      : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100"
+                  }`}
+                >
+                  Citizenship ({citizenshipCards.length})
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setOutputView("plain")}
@@ -914,6 +934,83 @@ export default function Playground() {
                     Supports images, multi-page PDFs, Word (.docx) files, and bordered tables with Markdown export.
                   </p>
                 )}
+              </div>
+            ) : outputView === "citizenship" && citizenshipCards.length > 0 ? (
+              <div className="space-y-4">
+                {citizenshipCards.map((card) => {
+                  const fields: { en: string; ne: string; val: string }[] = [
+                    { en: "Issuing Office", ne: "कार्यालय", val: card.issuingOffice },
+                    { en: "Copy Note", ne: "प्रतिलिपि", val: card.copyNote },
+                    { en: "Citizenship No.", ne: "ना.प्र.नं.", val: card.citizenshipNo },
+                    { en: "Full Name", ne: "नाम थर", val: card.fullName },
+                    { en: "Sex", ne: "लिङ्ग", val: card.sexEn ? `${card.sex} · ${card.sexEn}` : card.sex },
+                    { en: "Date of Birth", ne: "जन्म मिति", val: card.dateOfBirth },
+                    {
+                      en: "Birth Place",
+                      ne: "जन्म स्थान",
+                      val: [card.birthDistrict, card.birthMunicipality, card.birthWard ? `वडा नं. ${card.birthWard}` : ""]
+                        .filter(Boolean)
+                        .join(", "),
+                    },
+                    {
+                      en: "Permanent Address",
+                      ne: "स्थायी बासस्थान",
+                      val: [
+                        card.permanentDistrict,
+                        card.permanentMunicipality,
+                        card.permanentWard ? `वडा नं. ${card.permanentWard}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(", "),
+                    },
+                    { en: "Father's Name", ne: "बाबुको नाम थर", val: card.fatherName },
+                    { en: "Father's Address", ne: "बाबुको ठेगाना", val: card.fatherAddress },
+                    { en: "Citizenship Type", ne: "ना.कि.", val: card.fatherCitizenshipType },
+                    { en: "Mother's Name", ne: "आमाको नाम थर", val: card.motherName },
+                    { en: "Mother's Address", ne: "आमाको ठेगाना", val: card.motherAddress },
+                    { en: "Spouse's Name", ne: "पति/पत्नीको नाम थर", val: card.spouseName },
+                    { en: "Spouse's Address", ne: "पति/पत्नीको ठेगाना", val: card.spouseAddress },
+                  ].filter((f) => Boolean(f.val));
+
+                  return (
+                    <div key={card.index} className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+                      <div className="px-3.5 py-2 bg-zinc-50 dark:bg-zinc-900/70 border-b border-zinc-200/80 dark:border-zinc-800 flex items-center justify-between gap-2 text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                        <span>
+                          {citizenshipCards.length > 1 ? `Citizenship Card ${card.index}` : "Nepali Citizenship"} · {fields.length} fields
+                        </span>
+                        <div className="flex items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => navigator.clipboard.writeText(JSON.stringify(card, null, 2))}
+                            className="text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                          >
+                            Copy JSON
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => navigator.clipboard.writeText(formatCitizenshipMarkdown([card]))}
+                            className="text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                          >
+                            Copy MD
+                          </button>
+                        </div>
+                      </div>
+                      <dl className="divide-y divide-zinc-100 dark:divide-zinc-800/80 text-[13px]">
+                        {fields.map((f) => (
+                          <div key={f.en} className="px-3.5 py-2 grid grid-cols-12 gap-2 items-baseline">
+                            <dt className="col-span-5 text-zinc-500 dark:text-zinc-400 text-[12px]">
+                              <span className="font-medium text-zinc-700 dark:text-zinc-300">{f.en}</span>
+                              <span className="block font-deva text-[11px] text-zinc-400 dark:text-zinc-500">{f.ne}</span>
+                            </dt>
+                            <dd className="col-span-7 font-deva text-[14.5px] text-zinc-950 dark:text-zinc-100 break-words">
+                              {f.val}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                  );
+                })}
               </div>
             ) : outputView === "tables" && tables.length > 0 ? (
               <div className="space-y-5">
